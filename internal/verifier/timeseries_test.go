@@ -101,7 +101,7 @@ func (suite *IntegrationTestSuite) TestTimeSeries_Partition() {
 	)
 	suite.Require().NoError(err)
 
-	suite.processPartitionIDRangeTasks(verifier, task.QueryFilter.Namespace)
+	suite.processIDPartitioningTasks(verifier, task.QueryFilter.Namespace)
 
 	cursor, err := verifier.verificationTaskCollection().Find(
 		ctx,

@@ -1,12 +1,12 @@
 package verifier
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 
 	"github.com/10gen/migration-verifier/internal/partitions"
 	"github.com/10gen/migration-verifier/internal/retry"
+	"github.com/10gen/migration-verifier/internal/types"
 	"github.com/10gen/migration-verifier/internal/util"
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
 	"github.com/10gen/migration-verifier/mmongo"
@@ -20,31 +20,31 @@ import (
 )
 
 var (
-	minOID = bsontools.ToRawValue(bson.ObjectID{})
-	maxOID = bsontools.ToRawValue(bson.ObjectID(bytes.Repeat([]byte{0xff}, len(bson.ObjectID{}))))
+	minOID = bsontools.ToRawValue(minObjectID)
+	maxOID = bsontools.ToRawValue(maxObjectID)
 
-	// idPartitionRanges are the _id ranges into which a collection’s
-	// generation-0 partitioning is split. Each range gets its own
-	// partitionIDRange task, which lets multiple workers partition the
-	// collection concurrently.
+	// nonObjectIDRanges are the _id ranges, besides the ObjectID range, into
+	// which a collection’s generation-0 partitioning is split. Each gets its
+	// own partitionIDRange task. The ObjectID range gets a partitionObjectIDs
+	// task.
 	//
 	// The ranges are:
 	//   - MinKey to the lowest possible ObjectID
-	//   - the lowest possible ObjectID to the highest possible ObjectID
 	//   - the highest possible ObjectID to MaxKey
 	//
 	// Note that, as with any adjacent partitions, adjacent ranges share a
 	// boundary value.
-	idPartitionRanges = [][2]bson.RawValue{
+	nonObjectIDRanges = [][2]bson.RawValue{
 		{bsontools.ToRawValue(bson.MinKey{}), minOID},
-		{minOID, maxOID},
 		{maxOID, bsontools.ToRawValue(bson.MaxKey{})},
 	}
 )
 
-// createPartitionIDRangeTasks creates the partitionIDRange tasks that
-// partition the given collection task’s namespace.
-func (verifier *Verifier) createPartitionIDRangeTasks(
+// createIDPartitioningTasks creates the tasks that partition the given
+// collection task’s namespace by _id: a partitionIDRange task for each of
+// nonObjectIDRanges, and a partitionObjectIDs task for the ObjectID range.
+// It returns the number of tasks.
+func (verifier *Verifier) createIDPartitioningTasks(
 	ctx context.Context,
 	task *tasks.Task,
 	shardKeyFields []string,
@@ -52,19 +52,23 @@ func (verifier *Verifier) createPartitionIDRangeTasks(
 	srcColl := verifier.srcClientCollection(task)
 	dstNs := FullName(verifier.dstClientCollection(task))
 
-	for _, idRange := range idPartitionRanges {
+	makePartition := func(lower, upper bson.RawValue) *partitions.Partition {
+		return &partitions.Partition{
+			Key: partitions.PartitionKey{
+				Lower: lower,
+			},
+			Ns: &partitions.Namespace{
+				srcColl.Database().Name(),
+				srcColl.Name(),
+			},
+			Upper: upper,
+		}
+	}
+
+	for _, idRange := range nonObjectIDRanges {
 		err := verifier.ensurePartitionIDRangeTask(
 			ctx,
-			&partitions.Partition{
-				Key: partitions.PartitionKey{
-					Lower: idRange[0],
-				},
-				Ns: &partitions.Namespace{
-					srcColl.Database().Name(),
-					srcColl.Name(),
-				},
-				Upper: idRange[1],
-			},
+			makePartition(idRange[0], idRange[1]),
 			shardKeyFields,
 			dstNs,
 		)
@@ -80,7 +84,23 @@ func (verifier *Verifier) createPartitionIDRangeTasks(
 		}
 	}
 
-	return len(idPartitionRanges), nil
+	err := verifier.ensurePartitionObjectIDsTask(
+		ctx,
+		makePartition(minOID, maxOID),
+		shardKeyFields,
+		dstNs,
+		option.None[bson.ObjectID](),
+	)
+	if err != nil {
+		return 0, errors.Wrapf(
+			err,
+			"creating %#q’s root %#q task",
+			FullName(srcColl),
+			tasks.PartitionObjectIDs,
+		)
+	}
+
+	return 1 + len(nonObjectIDRanges), nil
 }
 
 // ProcessPartitionIDRangeTask processes a partitionIDRange task.
@@ -135,7 +155,7 @@ func (verifier *Verifier) ProcessPartitionIDRangeTask(
 }
 
 // findLatestPartitionUpperBound returns the highest upper bound among
-// the verify-documents tasks that the referent partitionIDRange task created.
+// the verify-documents tasks that the referent partitioning task created.
 func (verifier *Verifier) findLatestPartitionUpperBound(
 	ctx context.Context,
 	parentTaskID bson.ObjectID,
@@ -144,6 +164,10 @@ func (verifier *Verifier) findLatestPartitionUpperBound(
 		ctx,
 		bson.D{
 			{"parent_task_id", parentTaskID},
+
+			// A partitionObjectIDs task’s child tasks also have a
+			// parent_task_id. Those aren’t partitions, though.
+			{"type", tasks.VerifyDocuments},
 		},
 		options.FindOne().
 			SetSort(bson.D{
@@ -316,22 +340,7 @@ func (verifier *Verifier) createPartitionTasksWithSampleRateRetryable(
 		return nil
 	}
 
-	idealNumPartitions := util.DivideToF64(collBytes, idealPartitionBytes)
-
-	docsPerPartition := util.DivideToF64(docsCount, idealNumPartitions)
-
-	sampleRate := util.DivideToF64(1, docsPerPartition)
-
-	if sampleRate > 0 && sampleRate < 1 {
-		pipeline = append(
-			pipeline,
-			bson.D{
-				{"$match", bson.D{
-					{"$sampleRate", sampleRate},
-				}},
-			},
-		)
-	}
+	pipeline = appendSampleRateStage(pipeline, collBytes, docsCount, idealPartitionBytes)
 
 	cursor, err := partitions.ForPartitionAggregation(srcColl).Aggregate(
 		ctx,
@@ -371,6 +380,36 @@ func (verifier *Verifier) createPartitionTasksWithSampleRateRetryable(
 	}
 
 	return partitionsCount, nil
+}
+
+// appendSampleRateStage appends a $sampleRate filter that, on average, keeps
+// one document per idealPartitionBytes of collection data. Each kept _id
+// becomes a partition boundary. Small collections get no filter, so every
+// document is kept.
+func appendSampleRateStage(
+	pipeline mongo.Pipeline,
+	collBytes types.ByteCount,
+	docsCount types.DocumentCount,
+	idealPartitionBytes types.ByteCount,
+) mongo.Pipeline {
+	idealNumPartitions := util.DivideToF64(collBytes, idealPartitionBytes)
+
+	docsPerPartition := util.DivideToF64(docsCount, idealNumPartitions)
+
+	sampleRate := util.DivideToF64(1, docsPerPartition)
+
+	if sampleRate > 0 && sampleRate < 1 {
+		pipeline = append(
+			pipeline,
+			bson.D{
+				{"$match", bson.D{
+					{"$sampleRate", sampleRate},
+				}},
+			},
+		)
+	}
+
+	return pipeline
 }
 
 func (v *Verifier) srcHasSampleRate() bool {

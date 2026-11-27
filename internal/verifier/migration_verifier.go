@@ -174,6 +174,10 @@ type Verifier struct {
 	// worthwhile for now.
 	partitionSizeInBytes types.ByteCount
 
+	// After this many partitions, a partitionObjectIDs task considers
+	// splitting the rest of its range.
+	objectIDSplitCheckInterval int
+
 	readPreference *readpref.ReadPref
 
 	logger *logger.Logger
@@ -246,6 +250,8 @@ func NewVerifier(settings VerifierSettings, logPath string) *Verifier {
 		readPreference:       readpref.Primary(),
 		partitionSizeInBytes: 400 * 1024 * 1024,
 		failureDisplaySize:   DefaultFailureDisplaySize,
+
+		objectIDSplitCheckInterval: defaultObjectIDSplitCheckInterval,
 
 		readConcernSetting: readConcern,
 		ddlHandling:        ddlHandling,
@@ -1712,7 +1718,7 @@ func (verifier *Verifier) partitionCollection(
 	switch schemeToUse {
 	case partitions.SchemeID:
 		if verifier.srcHasSampleRate() {
-			rangesCount, err := verifier.createPartitionIDRangeTasks(
+			tasksCount, err := verifier.createIDPartitioningTasks(
 				ctx,
 				task,
 				shardKeyFields,
@@ -1725,8 +1731,8 @@ func (verifier *Verifier) partitionCollection(
 				Int("workerNum", workerNum).
 				Any("task", task.PrimaryKey).
 				Str("namespace", srcNs).
-				Int("rangesCount", rangesCount).
-				Msgf("Created %#q _id-partitioning tasks.", tasks.PartitionIDRange)
+				Int("tasksCount", tasksCount).
+				Msg("Created _id-partitioning tasks.")
 
 			return nil
 		}

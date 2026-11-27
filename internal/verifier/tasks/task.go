@@ -58,13 +58,20 @@ const (
 	// as quickly as possible.
 	PartitionIDRange Type = "partitionIDRange"
 
+	// A partitionObjectIDs task is like a partitionIDRange task, but its
+	// range comprises only ObjectIDs. These, too, exist only in generation 0.
+	// After creating some partitions, such a task may split the rest of its
+	// range into two child tasks. That way the partitioning proceeds in
+	// parallel.
+	PartitionObjectIDs Type = "partitionObjectIDs"
+
 	// A processRecheckQueue task converts enqueued rechecks into new
 	// document-recheck tasks.
 	ProcessRecheckQueue Type = "processRecheckQueue"
 
 	// A verifyCollection task verifies collection metadata
 	// and, in generation 0, inserts either verify-documents tasks or
-	// partitionIDRange tasks.
+	// partitioning (i.e., partitionIDRange & partitionObjectIDs) tasks.
 	VerifyCollection Type = "verifyCollection"
 
 	// The “workhorse” task type: verify a partition of documents.
@@ -116,9 +123,26 @@ type Task struct {
 	// DstTimestamp is like SrcChangeOpTime but for the destination.
 	DstTimestamp option.Option[bson.Timestamp]
 
-	// ParentTaskID is the ID of the partitionIDRange task that created
-	// this (verify-documents) task, if any.
+	// ParentTaskID is the ID of the partitioning task that created this
+	// task, if any. That is either:
+	//   - the partitionIDRange or partitionObjectIDs task that created
+	//     this verify-documents task, or
+	//   - the partitionObjectIDs task that split its range to create this
+	//     partitionObjectIDs task.
 	ParentTaskID option.Option[bson.ObjectID] `bson:"parent_task_id,omitempty"`
+
+	// OIDSplit records a partitionObjectIDs task’s decision to split before
+	// the task creates its child tasks. That way a restart can finish the
+	// split rather than redo (or duplicate) the task’s partitioning.
+	OIDSplit option.Option[OIDSplit] `bson:"oid_split,omitempty"`
+}
+
+// OIDSplit describes how a partitionObjectIDs task divided the rest of its
+// range: one child covers [From, Mid], the other [Mid, the task’s upper
+// bound]. (Partition bounds are inclusive.)
+type OIDSplit struct {
+	From bson.ObjectID `bson:"from"`
+	Mid  bson.ObjectID `bson:"mid"`
 }
 
 func (t *Task) AugmentLogWithDetails(evt *zerolog.Event) {
