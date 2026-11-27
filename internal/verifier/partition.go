@@ -20,30 +20,27 @@ import (
 )
 
 var (
+	minKey = bsontools.ToRawValue(bson.MinKey{})
+	maxKey = bsontools.ToRawValue(bson.MaxKey{})
 	minOID = bsontools.ToRawValue(minObjectID)
-	maxOID = bsontools.ToRawValue(maxObjectID)
-
-	// nonObjectIDRanges are the _id ranges, besides the ObjectID range, into
-	// which a collection’s generation-0 partitioning is split. Each gets its
-	// own partitionIDRange task. The ObjectID range gets a partitionObjectIDs
-	// task.
-	//
-	// The ranges are:
-	//   - MinKey to the lowest possible ObjectID
-	//   - the highest possible ObjectID to MaxKey
-	//
-	// Note that, as with any adjacent partitions, adjacent ranges share a
-	// boundary value.
-	nonObjectIDRanges = [][2]bson.RawValue{
-		{bsontools.ToRawValue(bson.MinKey{}), minOID},
-		{maxOID, bsontools.ToRawValue(bson.MaxKey{})},
-	}
 )
 
 // createIDPartitioningTasks creates the tasks that partition the given
-// collection task’s namespace by _id: a partitionIDRange task for each of
-// nonObjectIDRanges, and a partitionObjectIDs task for the ObjectID range.
-// It returns the number of tasks.
+// collection task’s namespace by _id. It returns the number of tasks.
+//
+// The tasks are:
+//   - partitionIDRange for MinKey to the lowest possible ObjectID
+//   - partitionObjectIDs for the lowest possible ObjectID to the source’s
+//     greatest existing ObjectID (G)
+//   - partitionIDRange for G to MaxKey
+//
+// Ending the ObjectID range at G, rather than at the highest possible
+// ObjectID, keeps the ObjectID range’s midpoints within the data.
+//
+// If the source has no ObjectID _ids, G is the lowest possible ObjectID.
+//
+// Note that, as with any adjacent partitions, adjacent ranges share a
+// boundary value.
 func (verifier *Verifier) createIDPartitioningTasks(
 	ctx context.Context,
 	task *tasks.Task,
@@ -65,7 +62,38 @@ func (verifier *Verifier) createIDPartitioningTasks(
 		}
 	}
 
-	for _, idRange := range nonObjectIDRanges {
+	greatestOID, err := verifier.findGreatestObjectID(ctx, srcColl)
+	if err != nil {
+		return 0, errors.Wrapf(err, "seeking %#q’s greatest ObjectID _id", FullName(srcColl))
+	}
+
+	rootTask, err := verifier.ensurePartitionObjectIDsTask(
+		ctx,
+		makePartition(minOID, bsontools.ToRawValue(greatestOID.OrZero())),
+		shardKeyFields,
+		dstNs,
+		option.None[bson.ObjectID](),
+	)
+	if err != nil {
+		return 0, errors.Wrapf(
+			err,
+			"creating %#q’s root %#q task",
+			FullName(srcColl),
+			tasks.PartitionObjectIDs,
+		)
+	}
+
+	// If this collection task is a retry, the root task may predate this
+	// attempt, and G may have changed since then. The persisted root task’s
+	// upper bound is thus what the next range must start from.
+	oidUpper := rootTask.QueryFilter.Partition.Upper
+
+	idRanges := [][2]bson.RawValue{
+		{minKey, minOID},
+		{oidUpper, maxKey},
+	}
+
+	for _, idRange := range idRanges {
 		err := verifier.ensurePartitionIDRangeTask(
 			ctx,
 			makePartition(idRange[0], idRange[1]),
@@ -84,23 +112,7 @@ func (verifier *Verifier) createIDPartitioningTasks(
 		}
 	}
 
-	err := verifier.ensurePartitionObjectIDsTask(
-		ctx,
-		makePartition(minOID, maxOID),
-		shardKeyFields,
-		dstNs,
-		option.None[bson.ObjectID](),
-	)
-	if err != nil {
-		return 0, errors.Wrapf(
-			err,
-			"creating %#q’s root %#q task",
-			FullName(srcColl),
-			tasks.PartitionObjectIDs,
-		)
-	}
-
-	return 1 + len(nonObjectIDRanges), nil
+	return 1 + len(idRanges), nil
 }
 
 // ProcessPartitionIDRangeTask processes a partitionIDRange task.

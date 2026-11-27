@@ -8,8 +8,7 @@ import (
 
 // minObjectID and maxObjectID are the least and greatest possible ObjectID
 // values. Between them they bound every ObjectID that either cluster could
-// hold. That matters because partitions must also cover destination-only
-// documents whose _id lies outside the source’s range of ObjectIDs.
+// hold.
 var (
 	minObjectID = bson.ObjectID{}
 	maxObjectID = bson.ObjectID{

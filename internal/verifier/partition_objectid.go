@@ -22,18 +22,20 @@ import (
 // waiting for partitions.
 //
 // Most large collections’ _ids are ObjectIDs. So a collection’s ObjectID
-// range, [minObjectID, maxObjectID], gets a partitionObjectIDs task.
+// range gets a partitionObjectIDs task. That range runs from minObjectID to
+// the source’s greatest existing ObjectID, as of when the collection task
+// creates it. (A partitionIDRange task covers the ObjectIDs above that.
+// See createIDPartitioningTasks.)
 //
 // A partitionObjectIDs task partitions its range from the bottom up. After
-// every Verifier.objectIDSplitCheckInterval partitions, if any ObjectIDs
-// remain, it splits the remainder at its midpoint into two child tasks and
-// completes. The children do likewise, so the number of partitioning
-// cursors grows as needed. The workers themselves limit how many of those
-// run at once.
+// every Verifier.objectIDSplitCheckInterval partitions, it splits the rest
+// of its range at the midpoint into two child tasks and completes. The
+// children do likewise, so the number of partitioning cursors grows as
+// needed. The workers themselves limit how many of those run at once.
 //
 // ObjectIDs compare bytewise, so a range’s midpoint is simple arithmetic.
-// Midpoints are computed between the current position and the range’s
-// greatest existing ObjectID, so splits follow the data rather than the
+// Because the root range ends at an existing ObjectID, every task’s range
+// ends at or near real data. Midpoints thus follow the data rather than the
 // (mostly empty) ObjectID space.
 //
 // Resumability: every step is idempotent or recoverable from persisted state.
@@ -260,13 +262,11 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 
 		sinceCheck = 0
 
-		splitOpt, err := verifier.findObjectIDSplit(ctx, srcColl, cur, rangeUpper)
-		if err != nil {
-			return option.None[tasks.OIDSplit](), err
-		}
-
-		if splitOpt.IsSome() {
-			return splitOpt, nil
+		// A midpoint equal to cur would leave the rest of the range
+		// unsplit. That only happens if rangeUpper is at most 1 past cur.
+		mid := objectIDMidpoint(cur, rangeUpper)
+		if mid != cur {
+			return option.Some(tasks.OIDSplit{From: cur, Mid: mid}), nil
 		}
 	}
 
@@ -281,32 +281,6 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 	}
 
 	return option.None[tasks.OIDSplit](), nil
-}
-
-// findObjectIDSplit returns a split of the task’s remaining range,
-// [cur, rangeUpper], at the midpoint between cur and the range’s greatest
-// existing ObjectID. It returns None if no ObjectIDs remain past cur.
-func (verifier *Verifier) findObjectIDSplit(
-	ctx context.Context,
-	srcColl *mongo.Collection,
-	cur, rangeUpper bson.ObjectID,
-) (option.Option[tasks.OIDSplit], error) {
-	lastOIDOpt, err := verifier.findGreatestObjectID(ctx, srcColl, cur, rangeUpper)
-	if err != nil {
-		return option.None[tasks.OIDSplit](), errors.Wrapf(err, "seeking greatest ObjectID in range")
-	}
-
-	lastOID, has := lastOIDOpt.Get()
-	if !has {
-		return option.None[tasks.OIDSplit](), nil
-	}
-
-	mid := objectIDMidpoint(cur, lastOID)
-	if mid == cur {
-		return option.None[tasks.OIDSplit](), nil
-	}
-
-	return option.Some(tasks.OIDSplit{From: cur, Mid: mid}), nil
 }
 
 // persistAndFinishObjectIDSplit records the split decision on the task, then
@@ -352,7 +326,7 @@ func (verifier *Verifier) finishObjectIDSplit(
 		{split.From, split.Mid},
 		{split.Mid, rangeUpper},
 	} {
-		err := verifier.ensurePartitionObjectIDsTask(
+		_, err := verifier.ensurePartitionObjectIDsTask(
 			ctx,
 			&partitions.Partition{
 				Key: partitions.PartitionKey{
@@ -393,13 +367,12 @@ func (verifier *Verifier) finishObjectIDSplit(
 	)
 }
 
-// findGreatestObjectID returns the greatest ObjectID _id in [lower, upper]
-// on the source, via the _id index. Comparison operators on ObjectIDs match
-// only ObjectIDs, so no type check is needed.
+// findGreatestObjectID returns the source collection’s greatest ObjectID
+// _id, via the _id index. Comparison operators on ObjectIDs match only
+// ObjectIDs, so no type check is needed.
 func (verifier *Verifier) findGreatestObjectID(
 	ctx context.Context,
 	srcColl *mongo.Collection,
-	lower, upper bson.ObjectID,
 ) (option.Option[bson.ObjectID], error) {
 	var result option.Option[bson.ObjectID]
 
@@ -408,8 +381,8 @@ func (verifier *Verifier) findGreatestObjectID(
 			raw, err := partitions.ForPartitionAggregation(srcColl).FindOne(
 				ctx,
 				bson.D{{"_id", bson.D{
-					{"$gte", lower},
-					{"$lte", upper},
+					{"$gte", minObjectID},
+					{"$lte", maxObjectID},
 				}}},
 				options.FindOne().
 					SetSort(bson.D{{"_id", -1}}).
@@ -433,10 +406,8 @@ func (verifier *Verifier) findGreatestObjectID(
 
 			return nil
 		},
-		"seeking greatest ObjectID _id in %#q (%v to %v)",
+		"seeking greatest ObjectID _id in %#q",
 		FullName(srcColl),
-		lower,
-		upper,
 	).Run(ctx, verifier.logger)
 
 	return result, err

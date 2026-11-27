@@ -274,19 +274,21 @@ func (verifier *Verifier) ensurePartitionIDRangeTask(
 // partition.
 //
 // parentTaskID is the partitionObjectIDs task whose split creates this
-// task. It is None for a namespace’s root partitionObjectIDs task, which
-// covers every possible ObjectID.
+// task. It is None for a namespace’s root partitionObjectIDs task.
 //
 // If a task with the same namespace, parent, & lower bound already exists,
-// this does nothing. That makes it safe to call this more than once for the
-// same range (e.g., if a split is interrupted).
+// this leaves it unchanged. That makes it safe to call this more than once
+// for the same range (e.g., if a split is interrupted).
+//
+// This returns the persisted task, which may predate this call. Note that
+// that task’s upper bound may differ from idRange’s.
 func (verifier *Verifier) ensurePartitionObjectIDsTask(
 	ctx context.Context,
 	idRange *partitions.Partition,
 	shardKeys []string,
 	dstNamespace string,
 	parentTaskID option.Option[bson.ObjectID],
-) error {
+) (tasks.Task, error) {
 	lo.Assertf(
 		verifier.generation == 0,
 		"%#q tasks are only for generation 0, not %d",
@@ -317,9 +319,11 @@ func (verifier *Verifier) ensurePartitionObjectIDsTask(
 		parentFilter = bson.D{{"$exists", false}}
 	}
 
-	return retry.New().WithCallback(
+	var persisted tasks.Task
+
+	err := retry.New().WithCallback(
 		func(ctx context.Context, _ *retry.FuncInfo) error {
-			_, err := verifier.verificationTaskCollection().UpdateOne(
+			return verifier.verificationTaskCollection().FindOneAndUpdate(
 				ctx,
 				bson.D{
 					{"generation", task.Generation},
@@ -331,10 +335,10 @@ func (verifier *Verifier) ensurePartitionObjectIDsTask(
 				bson.D{
 					{"$setOnInsert", task},
 				},
-				options.UpdateOne().SetUpsert(true),
-			)
-
-			return err
+				options.FindOneAndUpdate().
+					SetUpsert(true).
+					SetReturnDocument(options.After),
+			).Decode(&persisted)
 		},
 		"persisting %#q task for %#q (%v to %v)",
 		task.Type,
@@ -342,6 +346,8 @@ func (verifier *Verifier) ensurePartitionObjectIDsTask(
 		idRange.Key.Lower,
 		idRange.Upper,
 	).Run(ctx, verifier.logger)
+
+	return persisted, err
 }
 
 func (verifier *Verifier) createDocumentRecheckTask(
