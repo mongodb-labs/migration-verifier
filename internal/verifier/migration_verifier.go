@@ -1659,10 +1659,6 @@ func (verifier *Verifier) partitionCollection(
 
 	idealNumPartitions := util.DivideToF64(collBytes, verifier.partitionSizeInBytes)
 
-	// A capped collection’s partitions are read in natural order, without
-	// _id bounds (see partitions.Partition.GetQueryParameters), so each
-	// partition would compare the entire collection. Hence a capped
-	// collection always gets a single partition.
 	if idealNumPartitions <= 1 {
 		verifier.logger.Debug().
 			Any("task", task.PrimaryKey).
