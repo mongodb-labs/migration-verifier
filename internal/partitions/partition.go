@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/10gen/migration-verifier/internal/util"
-	"github.com/10gen/migration-verifier/mbson"
 	"github.com/10gen/migration-verifier/mslices"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/pkg/errors"
@@ -57,10 +56,6 @@ type Partition struct {
 	// Unlike the lower bound, this always exists, even in natural partitioning.
 	Upper bson.RawValue `bson:"upperBound"`
 
-	// Set to true if the partition is for a capped collection. If so, this partition's
-	// upper/lower bounds should be set to the minKey and maxKey of the collection.
-	IsCapped bool `bson:"isCapped"`
-
 	Natural bool
 
 	// The hostname to use when querying in $natural order.
@@ -76,26 +71,12 @@ func (p *Partition) String() string {
 
 // GetLowerBoundString returns the string representation of this partition's lower bound.
 func (p *Partition) GetLowerBoundString() string {
-	return p.getIndexKeyBoundString(p.Key.Lower)
+	return p.Key.Lower.String()
 }
 
 // GetUpperBoundString returns the string representation of this partition's upper bound.
 func (p *Partition) GetUpperBoundString() string {
-	return p.getIndexKeyBoundString(p.Upper)
-}
-
-// getIndexKeyBoundString returns the string representation of the given index key bound.
-func (p *Partition) getIndexKeyBoundString(bound any) string {
-	switch b := bound.(type) {
-	case bson.RawValue:
-		return b.String()
-	case bson.MinKey:
-		return `{"$minKey":1}`
-	case bson.MaxKey:
-		return `{"$maxKey":1}`
-	default:
-		return fmt.Sprintf("%v", b)
-	}
+	return p.Upper.String()
 }
 
 type PartitionQueryParameters struct {
@@ -139,29 +120,22 @@ func (p *Partition) GetQueryParameters(clusterInfo *util.ClusterInfo, filterAndP
 		return params, nil
 	}
 
-	if p.IsCapped {
-		// For capped collections, sort the documents by their natural order. We deliberately
-		// exclude the ID filter to ensure that documents are inserted in the correct order.
-		params.sortField = option.Some("$natural")
-	} else {
-		// For non-capped collections, sort by _id to minimize the amount of time
-		// that a given document spends cached in memory.
-		params.sortField = option.Some("_id")
+	// Sort by _id to minimize the amount of time that a given document
+	// spends cached in memory.
+	params.sortField = option.Some("_id")
 
-		newPredicates, err := FilterIdBounds(clusterInfo, p.Key.Lower, p.Upper)
-		if err != nil {
-			return PartitionQueryParameters{}, err
-		}
-
-		// For non-capped collections, the cursor should use the ID filter and the _id index.
-		// Get the bounded query filter from the partition to be used in the Find command.
-		filterAndPredicates = append(
-			slices.Clone(filterAndPredicates),
-			lo.ToAnySlice(newPredicates)...,
-		)
-
-		params.hint = option.Some(bson.D{{"_id", 1}})
+	newPredicates, err := FilterIdBounds(clusterInfo, p.Key.Lower, p.Upper)
+	if err != nil {
+		return PartitionQueryParameters{}, err
 	}
+
+	// The cursor should use the ID filter and the _id index.
+	filterAndPredicates = append(
+		slices.Clone(filterAndPredicates),
+		lo.ToAnySlice(newPredicates)...,
+	)
+
+	params.hint = option.Some(bson.D{{"_id", 1}})
 
 	if len(filterAndPredicates) > 0 {
 		params.filter = option.Some(bson.D{{"$and", filterAndPredicates}})
@@ -173,9 +147,7 @@ func (p *Partition) GetQueryParameters(clusterInfo *util.ClusterInfo, filterAndP
 // FilterIdBounds returns a slice of query predicates that, when ANDed together,
 // effect a non-type-bracketed query for all values between the given boundaries
 // (inclusive). The query will NOT require fetching full documents.
-func FilterIdBounds(clusterInfo *util.ClusterInfo, lower, upper any) ([]bson.D, error) {
-	// For non-capped collections, the cursor should use the ID filter and the _id index.
-	// Get the bounded query filter from the partition to be used in the Find command.
+func FilterIdBounds(clusterInfo *util.ClusterInfo, lower, upper bson.RawValue) ([]bson.D, error) {
 	useExprFind := true
 
 	if clusterInfo != nil {
@@ -193,7 +165,7 @@ func FilterIdBounds(clusterInfo *util.ClusterInfo, lower, upper any) ([]bson.D, 
 // This returns a range filter on _id to be used in a Find query for the
 // partition.  This filter will properly handle mixed-type _ids, but on server versions
 // < 5.0, will not use indexes and thus will be very slow.
-func getExprPredicates(lower, upper any) ([]bson.D, error) {
+func getExprPredicates(lower, upper bson.RawValue) ([]bson.D, error) {
 	// We use $expr to avoid type bracketing and allow comparison of different _id types,
 	// and $literal to avoid MQL injection from an _id's value.
 	predicates := []bson.D{{
@@ -222,39 +194,30 @@ func getExprPredicates(lower, upper any) ([]bson.D, error) {
 // getExplicitTypeCheckPredicates compensates for the server’s type bracketing
 // by matching _id types between the partition’s min & max boundaries.
 // It should yield the same result as getExprPredicates.
-func getExplicitTypeCheckPredicates(lower, upper any) ([]bson.D, error) {
+func getExplicitTypeCheckPredicates(lower, upper bson.RawValue) ([]bson.D, error) {
 	_, betweenTypes, err := getTypeBracketExcludedBSONTypes(lower)
 	if err != nil {
-		return nil, errors.Wrapf(err, "getting types above lower bound (%T: %v)", lower, lower)
+		return nil, errors.Wrapf(err, "getting types above lower bound (%s: %v)", lower.Type, lower)
 	}
 
 	var rangePredicate bson.D
 	var orPredicates []bson.D
 
-	lowerRV, err := mbson.ConvertToRawValue(lower)
-	if err != nil {
-		return nil, errors.Wrapf(err, "converting lower bound (%T: %v) to %T", lower, lower, lowerRV)
-	}
-	if lowerRV.Type != bson.TypeMinKey {
+	if lower.Type != bson.TypeMinKey {
 		rangePredicate = bson.D{{"_id", bson.D{{"$gte", lower}}}}
 	}
 
-	upperRV, err := mbson.ConvertToRawValue(upper)
-	if err != nil {
-		return nil, errors.Wrapf(err, "converting upper bound (%T: %v) to %T", upper, upper, upperRV)
-	}
-
-	if upperRV.Type != bson.TypeMaxKey {
+	if upper.Type != bson.TypeMaxKey {
 		typesBelowUpper, typesAboveUpper, err := getTypeBracketExcludedBSONTypes(upper)
 		if err != nil {
-			return nil, errors.Wrapf(err, "getting types around upper bound (%T: %v)", upper, upper)
+			return nil, errors.Wrapf(err, "getting types around upper bound (%s: %v)", upper.Type, upper)
 		}
 
-		if slices.Contains(typesAboveUpper, lowerRV.Type) {
+		if slices.Contains(typesAboveUpper, lower.Type) {
 			return nil, fmt.Errorf(
 				"lower bound’s BSON type (%s) sorts later than upper bound’s (%s)",
-				lowerRV.Type,
-				upperRV.Type,
+				lower.Type,
+				upper.Type,
 			)
 		}
 
@@ -265,7 +228,7 @@ func getExplicitTypeCheckPredicates(lower, upper any) ([]bson.D, error) {
 			),
 		)
 
-		if slices.Contains(typesBelowUpper, lowerRV.Type) {
+		if slices.Contains(typesBelowUpper, lower.Type) {
 			betweenTypes = lo.Intersect(betweenTypes, typesBelowUpper)
 			// If the limits’ types don’t sort together, then we OR the
 			// predicates together. This is correct because, in a non-$expr

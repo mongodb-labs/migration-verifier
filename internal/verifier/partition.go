@@ -304,7 +304,7 @@ func (verifier *Verifier) createPartitionTasksWithSampleRateRetryable(
 
 	idealPartitionBytes := verifier.partitionSizeInBytes
 
-	collBytes, docsCount, isCapped, err := partitions.GetSizeAndDocumentCount(
+	collBytes, docsCount, err := partitions.GetSizeAndDocumentCount(
 		ctx,
 		verifier.logger,
 		srcColl,
@@ -326,8 +326,7 @@ func (verifier *Verifier) createPartitionTasksWithSampleRateRetryable(
 				srcColl.Database().Name(),
 				srcColl.Name(),
 			},
-			Upper:    upperBound,
-			IsCapped: isCapped,
+			Upper: upperBound,
 		}
 
 		_, err := verifier.insertPartitionVerificationTask(
@@ -372,6 +371,11 @@ func (verifier *Verifier) createPartitionTasksWithSampleRateRetryable(
 		upperBound, err := cursor.Current.LookupErr("_id")
 		if err != nil {
 			return 0, errors.Wrapf(err, "fetching %#q from %#q’s sampling cursor", "_id", srcNs)
+		}
+
+		// A partition with identical lower and upper bounds is useless.
+		if upperBound.Equal(lowerBound) {
+			continue
 		}
 
 		err = createAndInsertPartition(lowerBound, upperBound)

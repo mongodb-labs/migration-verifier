@@ -174,7 +174,10 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_MixedIDTypes() {
 
 	verifier.partitionSizeInBytes = 10_000
 
-	collBytes, docsCount, isCapped, err := partitions.GetSizeAndDocumentCount(
+	// Only _id partitioning creates partitionIDRange tasks.
+	verifier.SetPartitioningScheme(partitions.SchemeID)
+
+	collBytes, docsCount, err := partitions.GetSizeAndDocumentCount(
 		ctx,
 		logger.NewDebugLogger(),
 		coll,
@@ -201,7 +204,7 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_MixedIDTypes() {
 	)
 
 	suite.Require().NoError(
-		verifier.partitionCollection(ctx, collTask, 0, collBytes, docsCount, isCapped),
+		verifier.partitionCollection(ctx, collTask, 0, collBytes, docsCount),
 	)
 
 	// Retrying the collection task should create no more partitioning
@@ -213,7 +216,7 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_MixedIDTypes() {
 	suite.waitForPartitioningReads(coll, len(docs))
 
 	suite.Require().NoError(
-		verifier.partitionCollection(ctx, collTask, 0, collBytes, docsCount, isCapped),
+		verifier.partitionCollection(ctx, collTask, 0, collBytes, docsCount),
 	)
 
 	assertBounds := func(task tasks.Task, lower, upper bson.RawValue) {
@@ -302,7 +305,7 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_NoObjectIDs() {
 
 	verifier.partitionSizeInBytes = 10_000
 
-	collBytes, docsCount, isCapped, err := partitions.GetSizeAndDocumentCount(
+	collBytes, docsCount, err := partitions.GetSizeAndDocumentCount(
 		ctx,
 		logger.NewDebugLogger(),
 		coll,
@@ -318,7 +321,7 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_NoObjectIDs() {
 	}
 
 	suite.Require().NoError(
-		verifier.partitionCollection(ctx, collTask, 0, collBytes, docsCount, isCapped),
+		verifier.partitionCollection(ctx, collTask, 0, collBytes, docsCount),
 	)
 
 	// The ObjectID range is empty, so the range above it starts at the

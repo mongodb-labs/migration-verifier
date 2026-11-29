@@ -173,7 +173,7 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 			Msg("Resuming partitioning from last-created partition’s upper bound.")
 	}
 
-	collBytes, docsCount, isCapped, err := partitions.GetSizeAndDocumentCount(ctx, verifier.logger, srcColl)
+	collBytes, docsCount, err := partitions.GetSizeAndDocumentCount(ctx, verifier.logger, srcColl)
 	if err != nil {
 		return option.None[tasks.OIDSplit](), errors.Wrapf(err, "getting %#q’s size", srcNs)
 	}
@@ -187,9 +187,8 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 				Key: partitions.PartitionKey{
 					Lower: bsontools.ToRawValue(lower),
 				},
-				Ns:       task.QueryFilter.Partition.Ns,
-				Upper:    bsontools.ToRawValue(upper),
-				IsCapped: isCapped,
+				Ns:    task.QueryFilter.Partition.Ns,
+				Upper: bsontools.ToRawValue(upper),
 			},
 			task.QueryFilter.ShardKeys,
 			task.QueryFilter.DstNamespace(),
