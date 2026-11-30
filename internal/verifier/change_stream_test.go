@@ -1268,16 +1268,16 @@ func (suite *IntegrationTestSuite) TestCursorKilledResilience() {
 
 	suite.Require().NoError(verifierRunner.Await())
 
-	failedTasks, incompleteTasks, err := FetchFailedAndIncompleteTasks(
+	failedTasks, incompleteCount, err := FetchFailedAndIncompleteTasks(
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
-		tasks.VerifyDocuments,
+		mslices.Of(tasks.VerifyDocuments),
 		verifier.generation,
 	)
 	suite.Require().NoError(err)
 
-	suite.Assert().Zero(incompleteTasks, "no incomplete tasks")
+	suite.Assert().Zero(incompleteCount, "no incomplete tasks")
 	suite.Require().Len(failedTasks, 1, "expect one failed task")
 }
 
@@ -1318,16 +1318,16 @@ func (suite *IntegrationTestSuite) testInsertsBeforeWritesOff(docsCount int) {
 	suite.Require().NoError(verifierRunner.Await())
 
 	generation := verifier.generation
-	failedTasks, incompleteTasks, err := FetchFailedAndIncompleteTasks(
+	failedTasks, incompleteCount, err := FetchFailedAndIncompleteTasks(
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
-		tasks.VerifyDocuments,
+		mslices.Of(tasks.VerifyDocuments),
 		generation,
 	)
 	suite.Require().NoError(err)
 
-	suite.Require().Empty(incompleteTasks, "all tasks should be finished")
+	suite.Require().Zero(incompleteCount, "all tasks should be finished")
 
 	totalFailed := lo.Reduce(
 		failedTasks,

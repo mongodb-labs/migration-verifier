@@ -44,18 +44,18 @@ const (
 func (verifier *Verifier) reportCollectionMetadataMismatches(ctx context.Context, out io.Writer) (bool, bool, error) {
 	generation, _ := verifier.getGeneration()
 
-	failedTasks, incompleteTasks, err := FetchFailedAndIncompleteTasks(
+	failedTasks, incompleteCount, err := FetchFailedAndIncompleteTasks(
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
-		tasks.VerifyCollection,
+		mslices.Of(tasks.VerifyCollection),
 		generation,
 	)
 	if err != nil {
 		return false, false, err
 	}
 
-	anyAreIncomplete := len(incompleteTasks) > 0
+	anyAreIncomplete := incompleteCount > 0
 
 	if len(failedTasks) == 0 {
 		return false, anyAreIncomplete, nil
@@ -114,18 +114,20 @@ func (verifier *Verifier) reportCollectionMetadataMismatches(ctx context.Context
 func (verifier *Verifier) reportDocumentMismatches(ctx context.Context, strBuilder *strings.Builder) (option.Option[time.Duration], bool, error) {
 	generation, _ := verifier.getGeneration()
 
-	failedTasks, incompleteTasks, err := FetchFailedAndIncompleteTasks(
+	failedTasks, incompleteCount, err := FetchFailedAndIncompleteTasks(
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
-		tasks.VerifyDocuments,
+		// An unfinished _id-partitioning task may yet create more
+		// document tasks, so it means the verification is incomplete.
+		mslices.Of(tasks.VerifyDocuments, tasks.PartitionIDRange),
 		generation,
 	)
 	if err != nil {
 		return option.None[time.Duration](), false, err
 	}
 
-	anyAreIncomplete := len(incompleteTasks) > 0
+	anyAreIncomplete := incompleteCount > 0
 
 	if len(failedTasks) == 0 {
 		// Nothing has failed/mismatched, so there’s nothing to print.
