@@ -30,7 +30,6 @@ import (
 	"github.com/samber/lo"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 const (
@@ -116,43 +115,6 @@ func (verifier *Verifier) reportCollectionMetadataMismatches(ctx context.Context
 	return shownCount > 0, anyAreIncomplete, nil
 }
 
-// anyPartitionIDRangeTasksIncomplete indicates whether any of the given
-// generation’s partitionIDRange tasks has yet to complete.
-func (verifier *Verifier) anyPartitionIDRangeTasksIncomplete(
-	ctx context.Context,
-	generation int,
-) (bool, error) {
-	var found bool
-
-	err := retry.New().WithCallback(
-		func(ctx context.Context, _ *retry.FuncInfo) error {
-			err := verifier.verificationTaskCollection().FindOne(
-				ctx,
-				bson.D{
-					{"generation", generation},
-					{"type", tasks.PartitionIDRange},
-					{"status", bson.D{{"$ne", tasks.Completed}}},
-				},
-				options.FindOne().SetProjection(bson.D{{"_id", 1}}),
-			).Err()
-
-			if errors.Is(err, mongo.ErrNoDocuments) {
-				found = false
-				return nil
-			}
-
-			found = err == nil
-
-			return err
-		},
-		"checking for generation %d’s incomplete %#q tasks",
-		generation,
-		tasks.PartitionIDRange,
-	).Run(ctx, verifier.logger)
-
-	return found, err
-}
-
 func (verifier *Verifier) reportDocumentMismatches(ctx context.Context, strBuilder *strings.Builder) (option.Option[time.Duration], bool, error) {
 	generation, _ := verifier.getGeneration()
 
@@ -168,15 +130,6 @@ func (verifier *Verifier) reportDocumentMismatches(ctx context.Context, strBuild
 	}
 
 	anyAreIncomplete := incompleteTasksCount > 0
-
-	if !anyAreIncomplete {
-		// An unfinished _id-partitioning task may yet create more
-		// document tasks.
-		anyAreIncomplete, err = verifier.anyPartitionIDRangeTasksIncomplete(ctx, generation)
-		if err != nil {
-			return option.None[time.Duration](), false, err
-		}
-	}
 
 	if len(failedTasks) == 0 {
 		// Nothing has failed/mismatched, so there’s nothing to print.
@@ -390,8 +343,8 @@ func (verifier *Verifier) reportDocumentMismatches(ctx context.Context, strBuild
 	return longestDurationOpt, anyAreIncomplete, nil
 }
 
-// FetchMismatchTasksAndIncompleteCount returns the # of tasks marked mismatched
-// for the given generation & task types, and the number of incomplete tasks of
+// FetchMismatchTasksAndIncompleteCount returns the tasks marked mismatched
+// for the given generation & task types, and the # of incomplete tasks of
 // those types.
 func FetchMismatchTasksAndIncompleteCount(
 	ctx context.Context,
@@ -400,7 +353,7 @@ func FetchMismatchTasksAndIncompleteCount(
 	taskTypes []tasks.Type,
 	generation int,
 ) ([]tasks.Task, int64, error) {
-	var failedTasks []tasks.Task
+	var mismatchTasks []tasks.Task
 	var incompleteCount int64
 
 	baseFilter := bson.D{
@@ -411,7 +364,7 @@ func FetchMismatchTasksAndIncompleteCount(
 	err := retry.New().WithCallback(
 		func(ctxIn context.Context, _ *retry.FuncInfo) error {
 			// Discard any results from a prior, failed attempt.
-			failedTasks = nil
+			mismatchTasks = nil
 
 			eg, ctx := contextplus.ErrGroup(ctxIn)
 
@@ -424,11 +377,11 @@ func FetchMismatchTasksAndIncompleteCount(
 					),
 				)
 				if err != nil {
-					return errors.Wrap(err, "finding failed tasks")
+					return errors.Wrap(err, "finding mismatch tasks")
 				}
 
-				if err := cur.All(ctx, &failedTasks); err != nil {
-					return errors.Wrap(err, "reading failed tasks")
+				if err := cur.All(ctx, &mismatchTasks); err != nil {
+					return errors.Wrap(err, "reading mismatch tasks")
 				}
 				return nil
 			})
@@ -450,12 +403,12 @@ func FetchMismatchTasksAndIncompleteCount(
 
 			return eg.Wait()
 		},
-		"fetching generation %d’s failed & incomplete %v tasks",
+		"fetching generation %d’s mismatch & incomplete %v tasks",
 		generation,
 		taskTypes,
 	).Run(ctx, logger)
 
-	return failedTasks, incompleteCount, err
+	return mismatchTasks, incompleteCount, err
 }
 
 type comparisonStatistics struct {
