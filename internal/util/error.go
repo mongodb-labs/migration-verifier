@@ -198,7 +198,8 @@ func isStaleReadConcernError(err error) bool {
 		return false
 	}
 
-	return srvErr.HasErrorMessage("afterClusterTime") &&
+	return srvErr.HasErrorMessage("readConcern") &&
+		srvErr.HasErrorMessage("afterClusterTime") &&
 		srvErr.HasErrorMessage("clusterTime")
 }
 

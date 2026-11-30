@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/10gen/migration-verifier/internal/logger"
@@ -1056,4 +1057,50 @@ func (suite *IntegrationTestSuite) findIDsInPartition(
 			return doc.Lookup("_id")
 		},
 	)
+}
+
+// TestPartitionIDRange_SummaryIncomplete verifies that the document-mismatch
+// report treats unfinished partitionIDRange tasks as incomplete
+// verification, even when every document task so far has completed.
+func (suite *IntegrationTestSuite) TestPartitionIDRange_SummaryIncomplete() {
+	ctx := suite.T().Context()
+
+	verifier := suite.BuildVerifier()
+	tasksColl := verifier.verificationTaskCollection()
+
+	insertTask := func(taskType tasks.Type, status tasks.Status) bson.ObjectID {
+		id := bson.NewObjectID()
+
+		_, err := tasksColl.InsertOne(ctx, tasks.Task{
+			PrimaryKey: id,
+			Generation: 0,
+			Status:     status,
+			Type:       taskType,
+			QueryFilter: tasks.QueryFilter{
+				Namespace: "db.coll",
+				To:        "db.coll",
+			},
+		})
+		suite.Require().NoError(err)
+
+		return id
+	}
+
+	insertTask(tasks.VerifyDocuments, tasks.Completed)
+	rangeTaskID := insertTask(tasks.PartitionIDRange, tasks.Processing)
+
+	_, anyIncomplete, err := verifier.reportDocumentMismatches(ctx, &strings.Builder{})
+	suite.Require().NoError(err)
+	suite.Assert().True(anyIncomplete, "unfinished partitioning means incomplete verification")
+
+	_, err = tasksColl.UpdateOne(
+		ctx,
+		bson.D{{"_id", rangeTaskID}},
+		bson.D{{"$set", bson.D{{"status", tasks.Completed}}}},
+	)
+	suite.Require().NoError(err)
+
+	_, anyIncomplete, err = verifier.reportDocumentMismatches(ctx, &strings.Builder{})
+	suite.Require().NoError(err)
+	suite.Assert().False(anyIncomplete, "verification is complete once partitioning finishes")
 }

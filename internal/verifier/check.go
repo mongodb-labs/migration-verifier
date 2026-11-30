@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/10gen/migration-verifier/contextplus"
-	"github.com/10gen/migration-verifier/internal/logger"
 	"github.com/10gen/migration-verifier/internal/retry"
 	"github.com/10gen/migration-verifier/internal/verifier/api"
 	"github.com/10gen/migration-verifier/internal/verifier/compare"
@@ -34,9 +33,16 @@ const (
 )
 
 var (
-	failedStatuses = mapset.NewSet(
+	mismatchStatuses = mapset.NewSet(
 		tasks.Failed,
 		tasks.MetadataMismatch,
+	)
+
+	finishedStatuses = mapset.NewSet(
+		append(
+			mismatchStatuses.ToSlice(),
+			tasks.Completed,
+		)...,
 	)
 
 	ChangeReaderOpts = mslices.Of(
@@ -609,46 +615,6 @@ func (verifier *Verifier) CreateInitialTasksIfNeeded(ctx context.Context) error 
 		return err
 	}
 	return nil
-}
-
-func FetchFailedAndIncompleteTasks(
-	ctx context.Context,
-	logger *logger.Logger,
-	coll *mongo.Collection,
-	taskType tasks.Type,
-	generation int,
-) ([]tasks.Task, []tasks.Task, error) {
-	var FailedTasks, allTasks, IncompleteTasks []tasks.Task
-
-	err := retry.New().WithCallback(
-		func(ctx context.Context, _ *retry.FuncInfo) error {
-			cur, err := coll.Find(ctx, bson.D{
-				bson.E{Key: "type", Value: taskType},
-				bson.E{Key: "generation", Value: generation},
-			})
-			if err != nil {
-				return err
-			}
-
-			err = cur.All(ctx, &allTasks)
-			if err != nil {
-				return err
-			}
-			for _, t := range allTasks {
-				if failedStatuses.Contains(t.Status) {
-					FailedTasks = append(FailedTasks, t)
-				} else if t.Status != tasks.Completed {
-					IncompleteTasks = append(IncompleteTasks, t)
-				}
-			}
-
-			return nil
-		},
-		"fetching generation %d's failed & incomplete tasks",
-		generation,
-	).Run(ctx, logger)
-
-	return FailedTasks, IncompleteTasks, err
 }
 
 // work is the logic for an individual worker thread.
