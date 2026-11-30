@@ -8,6 +8,7 @@ package tasks
 
 import (
 	"github.com/10gen/migration-verifier/internal/types"
+	"github.com/10gen/migration-verifier/mslices"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/rs/zerolog"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -78,11 +79,11 @@ const (
 //
 // NB: The worker’s query sorts on type, so this must be in lexicographical
 // order.
-var PriorityTypes = []Type{
+var PriorityTypes = mslices.Of(
 	ProcessRecheckQueue,
 	VerifyCollection,
 	VerifyDocuments,
-}
+)
 
 // Task stores source cluster info
 type Task struct {
