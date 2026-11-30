@@ -52,18 +52,15 @@ const (
 	// --------------------------------------------------
 
 	// A partitionIDRange task samples a range of _id values and inserts
-	// verify-documents tasks for that range. These exist only in generation
-	// 0. They sort first so that workers create document-verification tasks
-	// as quickly as possible.
+	// verify-documents tasks for that range.
 	PartitionIDRange Type = "partitionIDRange"
 
 	// A processRecheckQueue task converts enqueued rechecks into new
 	// document-recheck tasks.
 	ProcessRecheckQueue Type = "processRecheckQueue"
 
-	// A verifyCollection task verifies collection metadata
-	// and, in generation 0, inserts either verify-documents tasks or
-	// partitionIDRange tasks.
+	// A verifyCollection task verifies collection metadata. In generation 0
+	// it also inserts verifyDocuments and partitionIDRange tasks.
 	VerifyCollection Type = "verifyCollection"
 
 	// The “workhorse” task type: verify a partition of documents.
