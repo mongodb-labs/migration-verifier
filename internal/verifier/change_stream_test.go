@@ -1268,7 +1268,7 @@ func (suite *IntegrationTestSuite) TestCursorKilledResilience() {
 
 	suite.Require().NoError(verifierRunner.Await())
 
-	failedTasks, incompleteCount, err := FetchFailedAndIncompleteTasks(
+	failedTasks, incompleteCount, err := FetchMismatchTasksAndIncompleteCount(
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
@@ -1318,7 +1318,7 @@ func (suite *IntegrationTestSuite) testInsertsBeforeWritesOff(docsCount int) {
 	suite.Require().NoError(verifierRunner.Await())
 
 	generation := verifier.generation
-	failedTasks, incompleteCount, err := FetchFailedAndIncompleteTasks(
+	failedTasks, incompleteCount, err := FetchMismatchTasksAndIncompleteCount(
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),

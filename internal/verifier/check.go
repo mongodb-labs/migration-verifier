@@ -3,11 +3,9 @@ package verifier
 import (
 	"context"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/10gen/migration-verifier/contextplus"
-	"github.com/10gen/migration-verifier/internal/logger"
 	"github.com/10gen/migration-verifier/internal/retry"
 	"github.com/10gen/migration-verifier/internal/verifier/api"
 	"github.com/10gen/migration-verifier/internal/verifier/compare"
@@ -22,7 +20,6 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
-	"golang.org/x/sync/errgroup"
 )
 
 type GenerationStatus string
@@ -36,9 +33,16 @@ const (
 )
 
 var (
-	failedStatuses = mapset.NewSet(
+	mismatchStatuses = mapset.NewSet(
 		tasks.Failed,
 		tasks.MetadataMismatch,
+	)
+
+	finishedStatuses = mapset.NewSet(
+		append(
+			mismatchStatuses.ToSlice(),
+			tasks.Completed,
+		)...,
 	)
 
 	ChangeReaderOpts = mslices.Of(
@@ -611,73 +615,6 @@ func (verifier *Verifier) CreateInitialTasksIfNeeded(ctx context.Context) error 
 		return err
 	}
 	return nil
-}
-
-// FetchFailedAndIncompleteTasks returns the given generation’s failed tasks
-// of the given types, and the number of such tasks that are incomplete.
-func FetchFailedAndIncompleteTasks(
-	ctx context.Context,
-	logger *logger.Logger,
-	coll *mongo.Collection,
-	taskTypes []tasks.Type,
-	generation int,
-) ([]tasks.Task, int64, error) {
-	var failedTasks []tasks.Task
-	var incompleteCount int64
-
-	baseFilter := bson.D{
-		{"generation", generation},
-		{"type", bson.D{{"$in", taskTypes}}},
-	}
-
-	err := retry.New().WithCallback(
-		func(ctx context.Context, _ *retry.FuncInfo) error {
-			// Discard any results from a prior, failed attempt.
-			failedTasks = nil
-
-			eg, ctx := errgroup.WithContext(ctx)
-
-			eg.Go(func() error {
-				cur, err := coll.Find(
-					ctx,
-					append(
-						slices.Clone(baseFilter),
-						bson.E{"status", bson.D{{"$in", failedStatuses.ToSlice()}}},
-					),
-				)
-				if err != nil {
-					return errors.Wrap(err, "finding failed tasks")
-				}
-
-				if err := cur.All(ctx, &failedTasks); err != nil {
-					return errors.Wrap(err, "reading failed tasks")
-				}
-				return nil
-			})
-
-			eg.Go(func() error {
-				var err error
-				incompleteCount, err = coll.CountDocuments(
-					ctx,
-					append(
-						slices.Clone(baseFilter),
-						bson.E{"status", bson.D{{
-							"$nin",
-							append(failedStatuses.ToSlice(), tasks.Completed),
-						}}},
-					),
-				)
-				return errors.Wrap(err, "counting incomplete tasks")
-			})
-
-			return eg.Wait()
-		},
-		"fetching generation %d’s failed & incomplete %v tasks",
-		generation,
-		taskTypes,
-	).Run(ctx, logger)
-
-	return failedTasks, incompleteCount, err
 }
 
 // work is the logic for an individual worker thread.
