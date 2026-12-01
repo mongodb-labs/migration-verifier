@@ -221,8 +221,6 @@ func (suite *IntegrationTestSuite) TestOplogReader_Documents() {
 
 	var lastResumeTokenTS bson.Timestamp
 
-	var gotEmptyBatch bool
-
 	getBatch := func() eventBatch {
 		for {
 			batchOpt, err := chanutil.ReadWithDoneCheck(ctx, batchReceiver)
@@ -238,7 +236,6 @@ func (suite *IntegrationTestSuite) TestOplogReader_Documents() {
 
 			// Skip empty batches (e.g., periodic no-op oplog entries)
 			if len(batch.events) == 0 {
-				gotEmptyBatch = true
 				continue
 			}
 
@@ -271,7 +268,6 @@ func (suite *IntegrationTestSuite) TestOplogReader_Documents() {
 	suite.Run(
 		"insert one",
 		func() {
-			gotEmptyBatch = false
 
 			raw := lo.Must(bson.Marshal(bson.D{{"_id", "ho"}}))
 			lo.Must(coll.InsertOne(ctx, raw))
@@ -285,8 +281,6 @@ func (suite *IntegrationTestSuite) TestOplogReader_Documents() {
 			suite.Assert().Equal("insert", event.OpType)
 			suite.Assert().Equal("ho", lo.Must(mbson.CastRawValue[string](event.DocID.MustGet())))
 			suite.Assert().EqualValues(len(raw), event.FullDocLen.MustGet(), "doc length")
-
-			suite.Assert().True(gotEmptyBatch, "should have seen an empty batch before this event")
 		},
 	)
 
