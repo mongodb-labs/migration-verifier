@@ -8,6 +8,7 @@ package tasks
 
 import (
 	"github.com/10gen/migration-verifier/internal/types"
+	"github.com/10gen/migration-verifier/mslices"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/rs/zerolog"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -45,11 +46,9 @@ const (
 	// --------------------------------------------------
 	// Task types:
 	//
-	// NB: The non-primary task types picked by workers should be in
-	// lexicographical order of execution order. For example, we want the
-	// recheck queue tasks to start ASAP, and we want the
-	// collection-metadata tasks to run before the document tasks.
-	// `Primary` is excluded from this ordering requirement.
+	// NB: Workers claim the types in PriorityTypes first, in that order.
+	// They claim any other non-primary type only when no priority task is
+	// available. See PriorityTypes for details.
 	// --------------------------------------------------
 
 	// A processRecheckQueue task converts enqueued rechecks into new
@@ -66,6 +65,24 @@ const (
 	// The primary task creates a verifyCollection task for each
 	// namespace.
 	Primary Type = "primary"
+)
+
+// PriorityTypes are the task types that workers claim before any others.
+// Workers claim them in this order:
+//   - Recheck queue processing creates the generation’s document tasks,
+//     so it should start ASAP.
+//   - Collection-metadata tasks should run before document tasks.
+//   - Document comparison is the bulk of the verifier’s work.
+//
+// Workers claim other (non-primary) types, e.g., partitioning, only when
+// none of these is available.
+//
+// NB: The worker’s query sorts on type, so this must be in lexicographical
+// order.
+var PriorityTypes = mslices.Of(
+	ProcessRecheckQueue,
+	VerifyCollection,
+	VerifyDocuments,
 )
 
 // Task stores source cluster info

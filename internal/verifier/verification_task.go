@@ -9,6 +9,7 @@ package verifier
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -244,38 +245,32 @@ func (verifier *Verifier) insertDocumentRecheckTasks(
 	return err
 }
 
+// FindNextVerifyTaskAndUpdate claims the current generation’s next available
+// task. It claims tasks.PriorityTypes first, in that order, and other
+// (non-primary) types only when no priority task is available.
 func (verifier *Verifier) FindNextVerifyTaskAndUpdate(
 	ctx context.Context,
 ) (option.Option[tasks.Task], error) {
-	task := &tasks.Task{}
+	var taskOpt option.Option[tasks.Task]
 
 	err := retry.New().WithCallback(
 		func(ctx context.Context, _ *retry.FuncInfo) error {
-			err := verifier.verificationTaskCollection().FindOneAndUpdate(
+			var err error
+
+			taskOpt, err = verifier.claimTask(
 				ctx,
-				bson.M{
-					"$and": []bson.M{
-						{"generation": verifier.generation},
-						{"type": bson.M{"$ne": tasks.Primary}},
-						{"status": tasks.Added},
-					},
-				},
-				bson.M{
-					"$set": bson.M{
-						"status":     tasks.Processing,
-						"begin_time": time.Now(),
-					},
-				},
-				options.FindOneAndUpdate().
-					SetReturnDocument(options.After).
-					SetSort(bson.M{"type": 1}),
-			).Decode(task)
-			if err != nil {
-				task = nil
-				if errors.Is(err, mongo.ErrNoDocuments) {
-					err = nil
-				}
+				bson.D{{"$in", tasks.PriorityTypes}},
+				option.Some(bson.D{{"type", 1}}),
+			)
+			if err != nil || taskOpt.IsSome() {
+				return err
 			}
+
+			taskOpt, err = verifier.claimTask(
+				ctx,
+				bson.D{{"$nin", append(slices.Clone(tasks.PriorityTypes), tasks.Primary)}},
+				option.None[bson.D](),
+			)
 
 			return err
 		},
@@ -283,7 +278,46 @@ func (verifier *Verifier) FindNextVerifyTaskAndUpdate(
 		verifier.generation,
 	).Run(ctx, verifier.logger)
 
-	return option.FromPointer(task), err
+	return taskOpt, err
+}
+
+func (verifier *Verifier) claimTask(
+	ctx context.Context,
+	typeFilter bson.D,
+	sortOpt option.Option[bson.D],
+) (option.Option[tasks.Task], error) {
+	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
+	if sort, hasSort := sortOpt.Get(); hasSort {
+		opts.SetSort(sort)
+	}
+
+	var task tasks.Task
+
+	err := verifier.verificationTaskCollection().FindOneAndUpdate(
+		ctx,
+		bson.D{
+			{"generation", verifier.generation},
+			{"type", typeFilter},
+			{"status", tasks.Added},
+		},
+		bson.D{
+			{"$set", bson.D{
+				{"status", tasks.Processing},
+				{"begin_time", time.Now()},
+			}},
+		},
+		opts,
+	).Decode(&task)
+
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return option.None[tasks.Task](), nil
+	}
+
+	if err != nil {
+		return option.None[tasks.Task](), err
+	}
+
+	return option.Some(task), nil
 }
 
 func (verifier *Verifier) UpdateVerificationTask(ctx context.Context, task *tasks.Task) error {
