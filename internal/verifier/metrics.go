@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/10gen/migration-verifier/internal/verifier/compare"
+	"github.com/10gen/migration-verifier/internal/verifier/tasks"
+	"github.com/10gen/migration-verifier/mslices"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel/attribute"
@@ -22,6 +24,8 @@ const (
 	metricLabelCluster = attribute.Key("cluster")
 	metricLabelOpType  = attribute.Key("op_type")
 	metricLabelBatch   = attribute.Key("batch")
+	// metricLabelTaskType’s values are the task types in metricWorkerTaskTypes.
+	metricLabelTaskType = attribute.Key("task_type")
 
 	// metricLabelNamespace is a collection’s namespace (database.collection).
 	// Unlike the other labels, its values are customer data, and there can be
@@ -42,6 +46,15 @@ const (
 )
 
 var metricPhases = []string{Check, Recheck, Idle}
+
+// metricWorkerTaskTypes are the task types that workers process. The
+// active-workers gauge reports each of these, even when no worker is
+// processing one, so that every type’s series always exists.
+var metricWorkerTaskTypes = mslices.Of(
+	tasks.VerifyCollection,
+	tasks.VerifyDocuments,
+	tasks.ProcessRecheckQueue,
+)
 
 // Bucket boundaries. Durations are in seconds.
 var (
@@ -266,7 +279,7 @@ func newVerifierMetrics(provider otelmetric.MeterProvider) *verifierMetrics {
 		activeWorkers: lo.Must(meter.Int64ObservableGauge(
 			"migration_verifier_active_workers",
 			otelmetric.WithUnit("{worker}"),
-			otelmetric.WithDescription("Workers that are processing a task."),
+			otelmetric.WithDescription("Workers that are processing a task, by task type."),
 		)),
 	}
 }
@@ -398,19 +411,27 @@ func (m *verifierMetrics) recordTaskUpdateDuration(ctx context.Context, elapsed 
 
 // workerGaugeSource is what the active-workers gauge reads.
 type workerGaugeSource interface {
-	CountActive() int
+	CountActiveByType() map[tasks.Type]int
 }
 
 var _ workerGaugeSource = &WorkerTracker{}
 
-// observeWorkers makes the active-workers gauge observe workers. It may be
-// called only once.
+// observeWorkers makes the active-workers gauge observe workers, by task
+// type. It may be called only once.
 func (m *verifierMetrics) observeWorkers(workers workerGaugeSource) error {
 	lo.Assertf(m.workerCallback.IsNone(), "workers are already observed")
 
 	registration, err := m.meter.RegisterCallback(
 		func(_ context.Context, observer otelmetric.Observer) error {
-			observer.ObserveInt64(m.activeWorkers, int64(workers.CountActive()))
+			counts := workers.CountActiveByType()
+
+			for _, taskType := range metricWorkerTaskTypes {
+				observer.ObserveInt64(
+					m.activeWorkers,
+					int64(counts[taskType]),
+					otelmetric.WithAttributes(metricLabelTaskType.String(string(taskType))),
+				)
+			}
 
 			return nil
 		},
