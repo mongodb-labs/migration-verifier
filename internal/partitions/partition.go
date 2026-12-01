@@ -56,10 +56,6 @@ type Partition struct {
 	// Unlike the lower bound, this always exists, even in natural partitioning.
 	Upper bson.RawValue `bson:"upperBound"`
 
-	// Set to true if the partition is for a capped collection. If so, this partition's
-	// upper/lower bounds should be set to the minKey and maxKey of the collection.
-	IsCapped bool `bson:"isCapped"`
-
 	Natural bool
 
 	// The hostname to use when querying in $natural order.
@@ -124,29 +120,22 @@ func (p *Partition) GetQueryParameters(clusterInfo *util.ClusterInfo, filterAndP
 		return params, nil
 	}
 
-	if p.IsCapped {
-		// For capped collections, sort the documents by their natural order. We deliberately
-		// exclude the ID filter to ensure that documents are inserted in the correct order.
-		params.sortField = option.Some("$natural")
-	} else {
-		// For non-capped collections, sort by _id to minimize the amount of time
-		// that a given document spends cached in memory.
-		params.sortField = option.Some("_id")
+	// Sort by _id to minimize the amount of time that a given document
+	// spends cached in memory.
+	params.sortField = option.Some("_id")
 
-		newPredicates, err := FilterIdBounds(clusterInfo, p.Key.Lower, p.Upper)
-		if err != nil {
-			return PartitionQueryParameters{}, err
-		}
-
-		// For non-capped collections, the cursor should use the ID filter and the _id index.
-		// Get the bounded query filter from the partition to be used in the Find command.
-		filterAndPredicates = append(
-			slices.Clone(filterAndPredicates),
-			lo.ToAnySlice(newPredicates)...,
-		)
-
-		params.hint = option.Some(bson.D{{"_id", 1}})
+	newPredicates, err := FilterIdBounds(clusterInfo, p.Key.Lower, p.Upper)
+	if err != nil {
+		return PartitionQueryParameters{}, err
 	}
+
+	// The cursor should use the ID filter and the _id index.
+	filterAndPredicates = append(
+		slices.Clone(filterAndPredicates),
+		lo.ToAnySlice(newPredicates)...,
+	)
+
+	params.hint = option.Some(bson.D{{"_id", 1}})
 
 	if len(filterAndPredicates) > 0 {
 		params.filter = option.Some(bson.D{{"$and", filterAndPredicates}})
@@ -159,8 +148,6 @@ func (p *Partition) GetQueryParameters(clusterInfo *util.ClusterInfo, filterAndP
 // effect a non-type-bracketed query for all values between the given boundaries
 // (inclusive). The query will NOT require fetching full documents.
 func FilterIdBounds(clusterInfo *util.ClusterInfo, lower, upper bson.RawValue) ([]bson.D, error) {
-	// For non-capped collections, the cursor should use the ID filter and the _id index.
-	// Get the bounded query filter from the partition to be used in the Find command.
 	useExprFind := true
 
 	if clusterInfo != nil {
@@ -208,59 +195,53 @@ func getExprPredicates(lower, upper bson.RawValue) ([]bson.D, error) {
 // by matching _id types between the partition’s min & max boundaries.
 // It should yield the same result as getExprPredicates.
 func getExplicitTypeCheckPredicates(lower, upper bson.RawValue) ([]bson.D, error) {
-	_, betweenTypes, err := getTypeBracketExcludedBSONTypes(lower)
+	_, typesAboveLower, err := getTypeBracketExcludedBSONTypes(lower)
 	if err != nil {
 		return nil, errors.Wrapf(err, "getting types above lower bound (%s: %v)", lower.Type, lower)
 	}
 
-	var rangePredicate bson.D
-	var orPredicates []bson.D
-
-	if lower.Type != bson.TypeMinKey {
-		rangePredicate = bson.D{{"_id", bson.D{{"$gte", lower}}}}
+	typesBelowUpper, typesAboveUpper, err := getTypeBracketExcludedBSONTypes(upper)
+	if err != nil {
+		return nil, errors.Wrapf(err, "getting types below upper bound (%s: %v)", upper.Type, upper)
 	}
 
-	if upper.Type != bson.TypeMaxKey {
-		typesBelowUpper, typesAboveUpper, err := getTypeBracketExcludedBSONTypes(upper)
-		if err != nil {
-			return nil, errors.Wrapf(err, "getting types around upper bound (%s: %v)", upper.Type, upper)
-		}
+	limitPredicates := mslices.Of(
+		boundPredicate("$gte", lower),
+		boundPredicate("$lte", upper),
+	)
 
-		if slices.Contains(typesAboveUpper, lower.Type) {
-			return nil, fmt.Errorf(
-				"lower bound’s BSON type (%s) sorts later than upper bound’s (%s)",
-				lower.Type,
-				upper.Type,
-			)
-		}
-
-		bothLimitsPredicate := mslices.Compact(
-			mslices.Of(
-				rangePredicate,
-				bson.D{{"_id", bson.D{{"$lte", upper}}}},
-			),
+	switch {
+	case slices.Contains(typesAboveUpper, lower.Type):
+		return nil, fmt.Errorf(
+			"lower bound’s BSON type (%s) sorts later than upper bound’s (%s)",
+			lower.Type,
+			upper.Type,
 		)
-
-		if slices.Contains(typesBelowUpper, lower.Type) {
-			betweenTypes = lo.Intersect(betweenTypes, typesBelowUpper)
-			// If the limits’ types don’t sort together, then we OR the
-			// predicates together. This is correct because, in a non-$expr
-			// query, “foo > 5” means “foo > 5 AND foo is numeric”.
-			orPredicates = bothLimitsPredicate
-		} else {
-			// If the limits sort together, then we AND them together.
-			return bothLimitsPredicate, nil
-		}
-	} else {
-		orPredicates = mslices.Of(rangePredicate)
+	case !slices.Contains(typesBelowUpper, lower.Type):
+		// The bounds share a type bracket, so AND them.
+		return limitPredicates, nil
 	}
 
-	if len(betweenTypes) > 0 {
+	// The bounds are in different type brackets. Bracketing confines each
+	// limit to its own bracket, so OR them, plus any brackets in between.
+	orPredicates := limitPredicates
+	if between := lo.Intersect(typesAboveLower, typesBelowUpper); len(between) > 0 {
 		orPredicates = append(
 			orPredicates,
-			bson.D{{"_id", bson.D{{"$type", typesToStrings(betweenTypes)}}}},
+			bson.D{{"_id", bson.D{{"$type", typesToStrings(between)}}}},
 		)
 	}
 
-	return []bson.D{{{"$or", mslices.Compact(orPredicates)}}}, nil
+	return []bson.D{{{"$or", orPredicates}}}, nil
+}
+
+// boundPredicate returns {_id: {<op>: bound}}, except for MinKey & MaxKey.
+// Comparisons with those aren’t type-bracketed and so would match every _id;
+// for those we match the bound itself instead.
+func boundPredicate(op string, bound bson.RawValue) bson.D {
+	if bound.Type == bson.TypeMinKey || bound.Type == bson.TypeMaxKey {
+		return bson.D{{"_id", bound}}
+	}
+
+	return bson.D{{"_id", bson.D{{op, bound}}}}
 }

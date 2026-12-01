@@ -144,7 +144,7 @@ func (suite *IntegrationTestSuite) TestPartitionEmptyCollection() {
 		},
 	}
 
-	err := verifier.partitionCollection(ctx, task, 0, 0, 0, false)
+	err := verifier.partitionCollection(ctx, task, 0, 0, 0)
 	require.NoError(err, "should partition collection")
 
 	taskOpt, err := verifier.FindNextVerifyTaskAndUpdate(ctx)
@@ -459,16 +459,20 @@ func (suite *IntegrationTestSuite) TestTypesBetweenBoundaries() {
 	}
 
 	_, err := suite.srcMongoClient.Database("keyhole").Collection("dealers").InsertMany(ctx, []any{
+		bson.D{{"_id", bson.MinKey{}}, {"x", 1}},
 		bson.D{{"_id", nil}},
 		bson.D{{"_id", int32(123)}},
 		bson.D{{"_id", bson.Symbol("oh yeah")}},
+		bson.D{{"_id", bson.MaxKey{}}, {"x", 1}},
 	})
 	suite.Require().NoError(err)
 
 	_, err = suite.dstMongoClient.Database("keyhole").Collection("dealers").InsertMany(ctx, []any{
+		bson.D{{"_id", bson.MinKey{}}, {"x", 2}},
 		bson.D{{"_id", nil}},
 		bson.D{{"_id", int32(123)}},
 		bson.D{{"_id", "oh yeah"}},
+		bson.D{{"_id", bson.MaxKey{}}, {"x", 2}},
 	})
 	suite.Require().NoError(err)
 
@@ -478,10 +482,18 @@ func (suite *IntegrationTestSuite) TestTypesBetweenBoundaries() {
 		docsCount, mismatches int
 	}{
 		{
-			label:     "MinKey to int 999",
-			lower:     bsontools.ToRawValue(bson.MinKey{}),
-			upper:     bsontools.ToRawValue(int32(999)),
-			docsCount: 2,
+			label:      "MinKey to int 999",
+			lower:      bsontools.ToRawValue(bson.MinKey{}),
+			upper:      bsontools.ToRawValue(int32(999)),
+			docsCount:  3,
+			mismatches: 1,
+		},
+		{
+			label:      "MinKey to MaxKey",
+			lower:      bsontools.ToRawValue(bson.MinKey{}),
+			upper:      bsontools.ToRawValue(bson.MaxKey{}),
+			docsCount:  5,
+			mismatches: 4,
 		},
 		{
 			label:     "between numeric types",
@@ -512,15 +524,15 @@ func (suite *IntegrationTestSuite) TestTypesBetweenBoundaries() {
 			label:      "0 to MaxKey",
 			lower:      bsontools.ToRawValue(0),
 			upper:      bsontools.ToRawValue(bson.MaxKey{}),
-			docsCount:  2,
-			mismatches: 2,
+			docsCount:  3,
+			mismatches: 3,
 		},
 		{
 			label:      "long 999 to MaxKey",
 			lower:      bsontools.ToRawValue(int64(999)),
 			upper:      bsontools.ToRawValue(bson.MaxKey{}),
-			docsCount:  1,
-			mismatches: 2,
+			docsCount:  2,
+			mismatches: 3,
 		},
 	}
 
@@ -1584,17 +1596,15 @@ func TestVerifierCompareDocs(t *testing.T) {
 	makeDocBatchChannel := func(docs []bson.D) <-chan compare.ToComparatorMsg {
 		theChan := make(chan compare.ToComparatorMsg, 1)
 
-		theChan <- compare.ToComparatorMsg{
-			DocsWithTS: lo.Map(
-				docs,
-				func(doc bson.D, i int) compare.DocWithTS {
-					return compare.NewDocWithTSFromPool(
-						testutil.MustMarshal(doc),
-						bson.Timestamp{1, uint32(i)},
-					)
-				},
-			),
-		}
+		theChan <- compare.DocsToComparatorMsg(lo.Map(
+			docs,
+			func(doc bson.D, i int) compare.DocWithTS {
+				return compare.NewDocWithTSFromPool(
+					testutil.MustMarshal(doc),
+					bson.Timestamp{1, uint32(i)},
+				)
+			},
+		))
 
 		close(theChan)
 
@@ -1985,7 +1995,10 @@ func (suite *IntegrationTestSuite) TestVerifierCompareMetadata() {
 	suite.Require().NoError(
 		verifier.verifyMetadataAndPartitionCollection(ctx, 1, task),
 	)
-	suite.Equal(tasks.Failed, task.Status)
+
+	// Cappedness doesn’t affect partitioning, so the data is still compared.
+	suite.Equal(tasks.MetadataMismatch, task.Status)
+
 	// Capped and size should differ
 	var wrongFields []string
 
