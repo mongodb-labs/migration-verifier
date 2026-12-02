@@ -167,7 +167,8 @@ func (verifier *Verifier) ProcessPartitionIDRangeTask(
 }
 
 // findLatestPartitionUpperBound returns the highest upper bound among
-// the verify-documents tasks that the referent partitioning task created.
+// the verify-documents tasks that the referent partitionIDRange task created.
+// This lets us resume partitioning from where we last stopped.
 func (verifier *Verifier) findLatestPartitionUpperBound(
 	ctx context.Context,
 	parentTaskID bson.ObjectID,
