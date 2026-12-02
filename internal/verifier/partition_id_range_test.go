@@ -113,6 +113,8 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_MixedIDTypes() {
 		suite.T().Skip("Need a source version with $sampleRate.")
 	}
 
+	verifier.SetPartitioningScheme(partitions.SchemeID)
+
 	dbName := suite.DBNameForTest()
 	collName := "coll"
 	ns := dbName + "." + collName
@@ -229,6 +231,8 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_Resume() {
 		suite.T().Skip("Need a source version with $sampleRate.")
 	}
 
+	verifier.SetPartitioningScheme(partitions.SchemeID)
+
 	dbName := suite.DBNameForTest()
 	collName := "coll"
 	ns := dbName + "." + collName
@@ -318,6 +322,7 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_Reset() {
 	ctx := suite.T().Context()
 
 	verifier := suite.BuildVerifier()
+	verifier.SetPartitioningScheme(partitions.SchemeID)
 
 	created, err := verifier.CreatePrimaryTaskIfNeeded(ctx)
 	suite.Require().NoError(err)
@@ -488,6 +493,7 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_SummaryIncomplete() {
 	ctx := suite.T().Context()
 
 	verifier := suite.BuildVerifier()
+	verifier.SetPartitioningScheme(partitions.SchemeID)
 	tasksColl := verifier.verificationTaskCollection()
 
 	insertTask := func(taskType tasks.Type, status tasks.Status) bson.ObjectID {
