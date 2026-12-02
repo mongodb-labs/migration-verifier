@@ -24,6 +24,7 @@ import (
 	"github.com/10gen/migration-verifier/internal/verifier/api"
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
 	"github.com/10gen/migration-verifier/mslices"
+	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/olekukonko/tablewriter"
 	"github.com/pkg/errors"
@@ -52,7 +53,7 @@ func (verifier *Verifier) reportCollectionMetadataMismatches(ctx context.Context
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
-		mslices.Of(tasks.VerifyCollection),
+		mapset.NewSet(tasks.VerifyCollection),
 		generation,
 	)
 	if err != nil {
@@ -122,7 +123,7 @@ func (verifier *Verifier) reportDocumentMismatches(ctx context.Context, strBuild
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
-		mslices.Of(tasks.VerifyDocuments),
+		mapset.NewSet(tasks.VerifyDocuments),
 		generation,
 	)
 	if err != nil {
@@ -350,7 +351,7 @@ func FetchMismatchTasksAndIncompleteCount(
 	ctx context.Context,
 	logger *logger.Logger,
 	coll *mongo.Collection,
-	taskTypes []tasks.Type,
+	taskTypes mapset.Set[tasks.Type],
 	generation int,
 ) ([]tasks.Task, int64, error) {
 	var mismatchTasks []tasks.Task
@@ -358,7 +359,7 @@ func FetchMismatchTasksAndIncompleteCount(
 
 	baseFilter := bson.D{
 		{"generation", generation},
-		{"type", bson.D{{"$in", taskTypes}}},
+		{"type", bson.D{{"$in", taskTypes.ToSlice()}}},
 	}
 
 	err := retry.New().WithCallback(
@@ -405,7 +406,7 @@ func FetchMismatchTasksAndIncompleteCount(
 		},
 		"fetching generation %d’s mismatch & incomplete %v tasks",
 		generation,
-		taskTypes,
+		taskTypes.ToSlice(),
 	).Run(ctx, logger)
 
 	return mismatchTasks, incompleteCount, err
