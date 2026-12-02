@@ -2,11 +2,11 @@ package verifier
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/10gen/migration-verifier/contextplus"
 	"github.com/10gen/migration-verifier/internal/logger"
 	"github.com/10gen/migration-verifier/internal/partitions"
 	"github.com/10gen/migration-verifier/internal/testutil"
@@ -706,7 +706,7 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_InterruptAndResume() {
 	// First run: interrupt partway through partitioning.
 	{
 		verifier := build()
-		runCtx, cancel := context.WithCancel(ctx)
+		runCtx, cancel := contextplus.WithCancelCause(ctx)
 
 		runner := RunVerifierCheck(runCtx, suite.T(), verifier)
 
@@ -722,7 +722,7 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_InterruptAndResume() {
 			"verifier should create partitions",
 		)
 
-		cancel()
+		cancel(fmt.Errorf("interrupting verifier run"))
 		_ = runner.Await()
 	}
 
