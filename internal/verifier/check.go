@@ -38,13 +38,6 @@ var (
 		tasks.MetadataMismatch,
 	)
 
-	finishedStatuses = mapset.NewSet(
-		append(
-			mismatchStatuses.ToSlice(),
-			tasks.Completed,
-		)...,
-	)
-
 	ChangeReaderOpts = mslices.Of(
 		ChangeReaderOptChangeStream,
 		ChangeReaderOptOplog,
