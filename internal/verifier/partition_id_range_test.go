@@ -150,6 +150,8 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_MixedIDTypes() {
 		suite.T().Skip("Need a source version with $sampleRate.")
 	}
 
+	verifier.SetPartitioningScheme(partitions.SchemeID)
+
 	dbName := suite.DBNameForTest()
 	collName := "coll"
 	ns := dbName + "." + collName
@@ -283,6 +285,8 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_NoObjectIDs() {
 		suite.T().Skip("Need a source version with $sampleRate.")
 	}
 
+	verifier.SetPartitioningScheme(partitions.SchemeID)
+
 	dbName := suite.DBNameForTest()
 	collName := "coll"
 	ns := dbName + "." + collName
@@ -362,6 +366,8 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_Resume() {
 		suite.T().Skip("Need a source version with $sampleRate.")
 	}
 
+	verifier.SetPartitioningScheme(partitions.SchemeID)
+
 	dbName := suite.DBNameForTest()
 	collName := "coll"
 	ns := dbName + "." + collName
@@ -418,13 +424,17 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_Resume() {
 	)
 }
 
-func (suite *IntegrationTestSuite) TestPartitionObjectIDs_Resume() {
+// TestPartitionObjectIDs_Restart checks that a partitionObjectIDs task that
+// restarts partitions its whole range again.
+func (suite *IntegrationTestSuite) TestPartitionObjectIDs_Restart() {
 	ctx := suite.T().Context()
 
 	verifier := suite.BuildVerifier()
 	if !verifier.srcHasSampleRate() {
 		suite.T().Skip("Need a source version with $sampleRate.")
 	}
+
+	verifier.SetPartitioningScheme(partitions.SchemeID)
 
 	dbName := suite.DBNameForTest()
 	collName := "coll"
@@ -465,20 +475,45 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_Resume() {
 	)
 	suite.Require().NoError(err)
 
-	suite.assertPartitioningResumes(
-		verifier,
-		rootTask,
-		resumeFrom,
-		func(task tasks.Task) error {
-			return verifier.ProcessPartitionObjectIDsTask(ctx, 0, task)
+	// Simulate an interrupted attempt that created a single partition.
+	stale, err := verifier.insertPartitionVerificationTask(
+		ctx,
+		&partitions.Partition{
+			Key:   rootTask.QueryFilter.Partition.Key,
+			Ns:    rootTask.QueryFilter.Partition.Ns,
+			Upper: resumeFrom,
 		},
+		nil,
+		ns,
+		option.Some(rootTask.PrimaryKey),
 	)
+	suite.Require().NoError(err)
+
+	suite.Require().NoError(verifier.ProcessPartitionObjectIDsTask(ctx, 0, rootTask))
+
+	updated := suite.findTasksByFilter(verifier, bson.D{{"_id", rootTask.PrimaryKey}})
+	suite.Require().Len(updated, 1)
+	suite.Assert().Equal(tasks.Completed, updated[0].Status)
 
 	suite.Assert().Len(
 		suite.findTasks(verifier, ns, tasks.PartitionObjectIDs),
 		1,
 		"too few partitions to split",
 	)
+
+	// The prior attempt’s partition remains, and the new attempt’s
+	// partitions tile the whole range.
+	children := suite.findChildPartitionTasks(verifier, rootTask.PrimaryKey)
+
+	fresh := lo.Reject(
+		children,
+		func(t tasks.Task, _ int) bool { return t.PrimaryKey == stale.PrimaryKey },
+	)
+	suite.Require().Len(fresh, len(children)-1, "prior attempt’s partition should remain")
+	suite.Require().GreaterOrEqual(len(fresh), 2, "should create multiple partitions")
+
+	suite.assertTiling(fresh, minOID, maxOID)
+	suite.assertPartitionsCoverDocs(verifier, fresh, len(ids))
 }
 
 // assertPartitioningResumes simulates an interrupted attempt to process the
@@ -540,6 +575,8 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_Split() {
 		suite.T().Skip("Need a source version with $sampleRate.")
 	}
 
+	verifier.SetPartitioningScheme(partitions.SchemeID)
+
 	dbName := suite.DBNameForTest()
 	collName := "coll"
 	ns := dbName + "." + collName
@@ -598,23 +635,28 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_Split() {
 
 		children := suite.findChildPartitionTasks(verifier, task.PrimaryKey)
 
+		splitChildren := suite.findTasksByFilter(
+			verifier,
+			bson.D{
+				{"type", tasks.PartitionObjectIDs},
+				{"parent_task_id", task.PrimaryKey},
+			},
+		)
+
 		// A task that split creates partitions up to its split point, and
 		// its child tasks cover the rest.
-		if split, has := task.OIDSplit.Get(); has {
-			suite.Assert().NotEmpty(children, "task %v should create partitions before splitting", task.PrimaryKey)
-
-			splitChildren := suite.findTasksByFilter(
-				verifier,
-				bson.D{
-					{"type", tasks.PartitionObjectIDs},
-					{"parent_task_id", task.PrimaryKey},
-				},
-			)
-
+		if len(splitChildren) > 0 {
 			if suite.Assert().Len(splitChildren, 2, "task %v’s split tasks", task.PrimaryKey) {
-				suite.Assert().Equal(bsontools.ToRawValue(split.From), splitChildren[0].QueryFilter.Partition.Key.Lower)
-				suite.Assert().Equal(bsontools.ToRawValue(split.Mid), splitChildren[0].QueryFilter.Partition.Upper)
-				suite.Assert().Equal(bsontools.ToRawValue(split.Mid), splitChildren[1].QueryFilter.Partition.Key.Lower)
+				splitFrom := splitChildren[0].QueryFilter.Partition.Key.Lower
+
+				suite.assertTiling(children, task.QueryFilter.Partition.Key.Lower, splitFrom)
+
+				suite.Assert().Equal(
+					splitChildren[0].QueryFilter.Partition.Upper,
+					splitChildren[1].QueryFilter.Partition.Key.Lower,
+					"task %v’s split tasks should share a boundary",
+					task.PrimaryKey,
+				)
 				suite.Assert().Equal(task.QueryFilter.Partition.Upper, splitChildren[1].QueryFilter.Partition.Upper)
 			}
 		} else {
@@ -644,8 +686,8 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_Split() {
 }
 
 // TestPartitionObjectIDs_InterruptAndResume checks that parallel ObjectID
-// partitioning, even across a verifier restart, yields partitions that
-// exactly tile the _id space.
+// partitioning, even across a verifier restart, yields partitions that cover
+// every document. (A restart may duplicate some partitions.)
 func (suite *IntegrationTestSuite) TestPartitionObjectIDs_InterruptAndResume() {
 	ctx := suite.T().Context()
 
@@ -686,6 +728,7 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_InterruptAndResume() {
 
 	build := func() *Verifier {
 		verifier := suite.BuildVerifier()
+		verifier.SetPartitioningScheme(partitions.SchemeID)
 		suite.Require().NoError(verifier.SetNumWorkers(8))
 		verifier.SetSrcNamespaces(mslices.Of(ns))
 		verifier.SetDstNamespaces(mslices.Of(ns))
@@ -742,7 +785,7 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_InterruptAndResume() {
 
 	partitionTasks := suite.findTasksByFilter(verifier, docTasksFilter)
 
-	suite.assertTiling(partitionTasks, minKey, maxKey)
+	suite.assertPartitionsCoverDocs(verifier, partitionTasks, len(docs))
 
 	for _, task := range partitionTasks {
 		suite.Assert().Equal(
@@ -759,6 +802,7 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_FinishInterruptedSplit
 	ctx := suite.T().Context()
 
 	verifier := suite.BuildVerifier()
+	verifier.SetPartitioningScheme(partitions.SchemeID)
 
 	dbName := suite.DBNameForTest()
 	collName := "coll"
@@ -782,26 +826,19 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_FinishInterruptedSplit
 	)
 	suite.Require().NoError(err)
 
-	split := tasks.OIDSplit{
-		From: bson.NewObjectIDFromTimestamp(time.Unix(1_000, 0)),
-		Mid:  bson.NewObjectIDFromTimestamp(time.Unix(2_000, 0)),
+	split := objectIDSplit{
+		from: bson.NewObjectIDFromTimestamp(time.Unix(1_000, 0)),
+		mid:  bson.NewObjectIDFromTimestamp(time.Unix(2_000, 0)),
 	}
 
-	// Simulate a prior attempt that recorded its split but created only one
-	// of its two child tasks.
-	_, err = verifier.verificationTaskCollection().UpdateOne(
-		ctx,
-		bson.D{{"_id", root.PrimaryKey}},
-		bson.D{{"$set", bson.D{{"oid_split", split}}}},
-	)
-	suite.Require().NoError(err)
-
+	// Simulate a prior attempt that split but created only one of its two
+	// child tasks.
 	_, err = verifier.ensurePartitionObjectIDsTask(
 		ctx,
 		&partitions.Partition{
-			Key:   partitions.PartitionKey{Lower: bsontools.ToRawValue(split.From)},
+			Key:   partitions.PartitionKey{Lower: bsontools.ToRawValue(split.from)},
 			Ns:    namespace,
-			Upper: bsontools.ToRawValue(split.Mid),
+			Upper: bsontools.ToRawValue(split.mid),
 		},
 		nil,
 		ns,
@@ -827,8 +864,8 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_FinishInterruptedSplit
 
 		suite.Assert().Equal(
 			mslices.Of(
-				[2]bson.RawValue{bsontools.ToRawValue(split.From), bsontools.ToRawValue(split.Mid)},
-				[2]bson.RawValue{bsontools.ToRawValue(split.Mid), maxOID},
+				[2]bson.RawValue{bsontools.ToRawValue(split.from), bsontools.ToRawValue(split.mid)},
+				[2]bson.RawValue{bsontools.ToRawValue(split.mid), maxOID},
 			),
 			lo.Map(
 				children,
@@ -854,6 +891,7 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_Reset() {
 	ctx := suite.T().Context()
 
 	verifier := suite.BuildVerifier()
+	verifier.SetPartitioningScheme(partitions.SchemeID)
 
 	created, err := verifier.CreatePrimaryTaskIfNeeded(ctx)
 	suite.Require().NoError(err)
@@ -1066,6 +1104,7 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_SummaryIncomplete() {
 	ctx := suite.T().Context()
 
 	verifier := suite.BuildVerifier()
+	verifier.SetPartitioningScheme(partitions.SchemeID)
 	tasksColl := verifier.verificationTaskCollection()
 
 	insertTask := func(taskType tasks.Type, status tasks.Status) bson.ObjectID {

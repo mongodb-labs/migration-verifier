@@ -145,19 +145,6 @@ type Task struct {
 	//   - the partitionObjectIDs task that split its range to create this
 	//     partitionObjectIDs task.
 	ParentTaskID option.Option[bson.ObjectID] `bson:"parent_task_id,omitempty"`
-
-	// OIDSplit records a partitionObjectIDs task’s decision to split before
-	// the task creates its child tasks. That way a restart can finish the
-	// split rather than redo (or duplicate) the task’s partitioning.
-	OIDSplit option.Option[OIDSplit] `bson:"oid_split,omitempty"`
-}
-
-// OIDSplit describes how a partitionObjectIDs task divided the rest of its
-// range: one child covers [From, Mid], the other [Mid, the task’s upper
-// bound]. (Partition bounds are inclusive.)
-type OIDSplit struct {
-	From bson.ObjectID `bson:"from"`
-	Mid  bson.ObjectID `bson:"mid"`
 }
 
 func (t *Task) AugmentLogWithDetails(evt *zerolog.Event) {

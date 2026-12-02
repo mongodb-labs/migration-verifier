@@ -14,6 +14,6 @@ package verifier
 // 8: Generation 0 partitions _id ranges in separate `partitionIDRange`
 //    and `partitionObjectIDs` tasks. Their verify-documents tasks store
 //    `parent_task_id`, as do partitionObjectIDs tasks that another
-//    partitionObjectIDs task’s split (`oid_split`) creates.
+//    partitionObjectIDs task’s split creates.
 
 const verifierMetadataVersion = 8

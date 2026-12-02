@@ -38,19 +38,43 @@ import (
 // ends at or near real data. Midpoints thus follow the data rather than the
 // (mostly empty) ObjectID space.
 //
-// Resumability: every step is idempotent or recoverable from persisted state.
-//   - A task resumes from the greatest upper bound among the partitions that
-//     it created (findLatestPartitionUpperBound).
-//   - A task records its split decision (OIDSplit) before creating its
-//     children, and children are upserted by (parent, lower bound). A
-//     restart thus finishes an interrupted split rather than duplicating it,
-//     and a task that has split never partitions again.
+// Resumability:
+//   - A task creates its two child tasks in order, lower range first, and
+//     upserts them by (parent, lower bound). So if a task already has child
+//     tasks, a prior attempt began to split, and the lower child’s bounds are
+//     the split’s. The task then finishes that split rather than partition
+//     again.
+//   - Otherwise a task partitions its range from its lower bound. Within one
+//     attempt, retries resume from the last partition created. A restart,
+//     though, starts over, so its partitions may duplicate a prior attempt’s.
+//     Because a task splits after objectIDSplitCheckInterval partitions, that
+//     duplicates at most that many partitions.
 //   - On restart, in-progress partitionObjectIDs tasks simply return to
 //     “added”; nothing is deleted.
 
 // After this many partitions, a partitionObjectIDs task splits the rest of
 // its range.
 const defaultObjectIDSplitCheckInterval = 100
+
+// objectIDSplit describes how a partitionObjectIDs task divides the rest of
+// its range: one child task covers [from, mid], the other [mid, the task’s
+// upper bound]. (Partition bounds are inclusive.)
+type objectIDSplit struct {
+	from, mid bson.ObjectID
+}
+
+// objectIDPartitioningProgress tracks a partitionObjectIDs task’s
+// partitioning across retries.
+type objectIDPartitioningProgress struct {
+	// cur is the last-created partition’s upper bound, or the task’s lower
+	// bound if the task has created no partitions.
+	cur bson.ObjectID
+
+	// sinceCheck counts the partitions created since the last split check.
+	sinceCheck int
+
+	partitionsCount int
+}
 
 // ProcessPartitionObjectIDsTask processes a partitionObjectIDs task.
 func (verifier *Verifier) ProcessPartitionObjectIDsTask(
@@ -68,6 +92,11 @@ func (verifier *Verifier) ProcessPartitionObjectIDsTask(
 
 	srcNs := task.QueryFilter.Namespace
 
+	rangeLower, err := rawToObjectID(task.QueryFilter.Partition.Key.Lower)
+	if err != nil {
+		return errors.Wrapf(err, "reading task %v’s lower bound", task.PrimaryKey)
+	}
+
 	rangeUpper, err := rawToObjectID(task.QueryFilter.Partition.Upper)
 	if err != nil {
 		return errors.Wrapf(err, "reading task %v’s upper bound", task.PrimaryKey)
@@ -80,22 +109,29 @@ func (verifier *Verifier) ProcessPartitionObjectIDsTask(
 		Stringer("lowerBound", task.QueryFilter.Partition.Key.Lower).
 		Stringer("upperBound", task.QueryFilter.Partition.Upper)
 
-	// A persisted split means that this task already finished partitioning.
-	// A restart may have interrupted it while it created its children.
-	if split, has := task.OIDSplit.Get(); has {
-		logEvent.Msg("Found persisted split point; finishing task.")
+	priorSplitOpt, err := verifier.findObjectIDSplit(ctx, &task)
+	if err != nil {
+		return err
+	}
+
+	// A prior attempt already finished partitioning and began to split. A
+	// restart (or a failed status update) must have interrupted it.
+	if split, has := priorSplitOpt.Get(); has {
+		logEvent.Msg("Found an interrupted split; finishing task.")
 
 		return verifier.finishObjectIDSplit(ctx, &task, split, rangeUpper)
 	}
 
 	logEvent.Msg("Partitioning ObjectID range.")
 
-	var splitOpt option.Option[tasks.OIDSplit]
+	progress := objectIDPartitioningProgress{cur: rangeLower}
+
+	var splitOpt option.Option[objectIDSplit]
 
 	err = retry.New().WithCallback(
 		func(ctx context.Context, fi *retry.FuncInfo) error {
 			var err error
-			splitOpt, err = verifier.partitionObjectIDsRetryable(ctx, fi, &task)
+			splitOpt, err = verifier.partitionObjectIDsRetryable(ctx, fi, &task, &progress)
 
 			return err
 		},
@@ -113,16 +149,16 @@ func (verifier *Verifier) ProcessPartitionObjectIDsTask(
 		Stringer("task", task.PrimaryKey).
 		Str("namespace", srcNs).
 		Stringer("lowerBound", task.QueryFilter.Partition.Key.Lower).
-		Stringer("upperBound", task.QueryFilter.Partition.Upper)
+		Stringer("upperBound", task.QueryFilter.Partition.Upper).
+		Int("partitionsCreated", progress.partitionsCount)
 
 	if split, has := splitOpt.Get(); has {
 		logEvent.
-			Int("partitionsCreated", defaultObjectIDSplitCheckInterval).
-			Stringer("task1LowerBound", split.From).
-			Stringer("task2LowerBound", split.Mid).
+			Stringer("task1LowerBound", split.from).
+			Stringer("task2LowerBound", split.mid).
 			Msg("Splitting this task’s remaining ObjectID range to two new tasks.")
 
-		return verifier.persistAndFinishObjectIDSplit(ctx, &task, split, rangeUpper)
+		return verifier.finishObjectIDSplit(ctx, &task, split, rangeUpper)
 	}
 
 	logEvent.Msg("Done partitioning ObjectID range.")
@@ -137,65 +173,42 @@ func (verifier *Verifier) ProcessPartitionObjectIDsTask(
 }
 
 // partitionObjectIDsRetryable creates the given partitionObjectIDs task’s
-// partitions, resuming from the last one that it created. It returns early,
-// with a split, if the task should split the rest of its range.
+// partitions, starting from progress.cur and advancing progress as it goes.
+// It returns early, with a split, if the task should split the rest of its
+// range.
 func (verifier *Verifier) partitionObjectIDsRetryable(
 	ctx context.Context,
 	fi *retry.FuncInfo,
 	task *tasks.Task,
-) (option.Option[tasks.OIDSplit], error) {
+	progress *objectIDPartitioningProgress,
+) (option.Option[objectIDSplit], error) {
 	srcColl := verifier.srcClientCollection(task)
 	srcNs := FullName(srcColl)
 
-	rangeLower, err := rawToObjectID(task.QueryFilter.Partition.Key.Lower)
-	if err != nil {
-		return option.None[tasks.OIDSplit](), errors.Wrapf(err, "reading task %v’s lower bound", task.PrimaryKey)
-	}
-
 	rangeUpper, err := rawToObjectID(task.QueryFilter.Partition.Upper)
 	if err != nil {
-		return option.None[tasks.OIDSplit](), errors.Wrapf(err, "reading task %v’s upper bound", task.PrimaryKey)
+		return option.None[objectIDSplit](), errors.Wrapf(err, "reading task %v’s upper bound", task.PrimaryKey)
 	}
 
-	cur := rangeLower
-
-	resumeFromOpt, err := verifier.findLatestPartitionUpperBound(ctx, task.PrimaryKey)
-	if err != nil {
-		return option.None[tasks.OIDSplit](), err
-	}
-
-	if resumeFrom, has := resumeFromOpt.Get(); has {
-		cur, err = rawToObjectID(resumeFrom)
-		if err != nil {
-			return option.None[tasks.OIDSplit](), errors.Wrapf(err, "reading resume point")
-		}
-
-		// If the range’s final partition already exists, then there’s
-		// nothing more to do.
-		if cur == rangeUpper {
-			return option.None[tasks.OIDSplit](), nil
-		}
-
-		verifier.logger.Info().
-			Any("task", task.PrimaryKey).
-			Str("namespace", srcNs).
-			Any("resumeFrom", cur).
-			Msg("Resuming partitioning from last-created partition’s upper bound.")
+	// If a prior try created the range’s final partition, then there’s
+	// nothing more to do.
+	if progress.cur == rangeUpper {
+		return option.None[objectIDSplit](), nil
 	}
 
 	collBytes, docsCount, err := partitions.GetSizeAndDocumentCount(ctx, verifier.logger, srcColl)
 	if err != nil {
-		return option.None[tasks.OIDSplit](), errors.Wrapf(err, "getting %#q’s size", srcNs)
+		return option.None[objectIDSplit](), errors.Wrapf(err, "getting %#q’s size", srcNs)
 	}
 
-	partitionsCount := 0
-
-	insertPartition := func(lower, upper bson.ObjectID) error {
+	// insertPartition creates a partition from progress.cur to upper, then
+	// advances progress.cur to upper.
+	insertPartition := func(upper bson.ObjectID) error {
 		_, err := verifier.insertPartitionVerificationTask(
 			ctx,
 			&partitions.Partition{
 				Key: partitions.PartitionKey{
-					Lower: bsontools.ToRawValue(lower),
+					Lower: bsontools.ToRawValue(progress.cur),
 				},
 				Ns:    task.QueryFilter.Partition.Ns,
 				Upper: bsontools.ToRawValue(upper),
@@ -205,12 +218,13 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 			option.Some(task.PrimaryKey),
 		)
 		if err != nil {
-			return errors.Wrapf(err, "inserting partition task (%v to %v) for %#q", lower, upper, srcNs)
+			return errors.Wrapf(err, "inserting partition task (%v to %v) for %#q", progress.cur, upper, srcNs)
 		}
 
-		partitionsCount++
+		progress.cur = upper
+		progress.partitionsCount++
 
-		fi.NoteSuccess("inserted partition #%d", partitionsCount)
+		fi.NoteSuccess("inserted partition #%d", progress.partitionsCount)
 
 		return nil
 	}
@@ -223,7 +237,7 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 	pipeline := appendSampleRateStage(
 		mongo.Pipeline{
 			{{"$match", bson.D{{"_id", bson.D{
-				{"$gt", cur},
+				{"$gt", progress.cur},
 				{"$lte", rangeUpper},
 			}}}}},
 			// NB: $sort MUST precede $project in order to avoid a blocking
@@ -244,96 +258,117 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 			SetHint(bson.D{{"_id", 1}}),
 	)
 	if err != nil {
-		return option.None[tasks.OIDSplit](), errors.Wrapf(err, "opening %#q’s ObjectID sampling cursor", srcNs)
+		return option.None[objectIDSplit](), errors.Wrapf(err, "opening %#q’s ObjectID sampling cursor", srcNs)
 	}
 
 	defer cursor.Close(ctx)
 	cursor.SetBatchSize(1)
 
-	sinceCheck := 0
-
 	for cursor.Next(ctx) {
 		boundary, err := bsontools.RawLookup[bson.ObjectID](cursor.Current, "_id")
 		if err != nil {
-			return option.None[tasks.OIDSplit](), errors.Wrapf(err, "reading %#q’s sampling cursor", srcNs)
+			return option.None[objectIDSplit](), errors.Wrapf(err, "reading %#q’s sampling cursor", srcNs)
 		}
 
-		if err := insertPartition(cur, boundary); err != nil {
-			return option.None[tasks.OIDSplit](), err
+		if err := insertPartition(boundary); err != nil {
+			return option.None[objectIDSplit](), err
 		}
 
-		cur = boundary
-		sinceCheck++
+		progress.sinceCheck++
 
-		if sinceCheck < verifier.objectIDSplitCheckInterval {
+		if progress.sinceCheck < verifier.objectIDSplitCheckInterval {
 			continue
 		}
 
-		sinceCheck = 0
+		progress.sinceCheck = 0
 
 		// A midpoint equal to cur would leave the rest of the range
 		// unsplit. That only happens if rangeUpper is at most 1 past cur.
-		mid := objectIDMidpoint(cur, rangeUpper)
-		if mid != cur {
-			return option.Some(tasks.OIDSplit{From: cur, Mid: mid}), nil
+		mid := objectIDMidpoint(progress.cur, rangeUpper)
+		if mid != progress.cur {
+			return option.Some(objectIDSplit{from: progress.cur, mid: mid}), nil
 		}
 	}
 
 	if cursor.Err() != nil {
-		return option.None[tasks.OIDSplit](), errors.Wrapf(cursor.Err(), "iterating %#q’s ObjectID sampling cursor", srcNs)
+		return option.None[objectIDSplit](), errors.Wrapf(cursor.Err(), "iterating %#q’s ObjectID sampling cursor", srcNs)
 	}
 
-	if cur != rangeUpper {
-		if err := insertPartition(cur, rangeUpper); err != nil {
-			return option.None[tasks.OIDSplit](), err
+	if progress.cur != rangeUpper {
+		if err := insertPartition(rangeUpper); err != nil {
+			return option.None[objectIDSplit](), err
 		}
 	}
 
-	return option.None[tasks.OIDSplit](), nil
+	return option.None[objectIDSplit](), nil
 }
 
-// persistAndFinishObjectIDSplit records the split decision on the task, then
-// creates the children and completes the task. Once the decision is
-// persisted, a restart will finish the split instead of partitioning again.
-func (verifier *Verifier) persistAndFinishObjectIDSplit(
+// findObjectIDSplit returns the split that a prior attempt to process the
+// given partitionObjectIDs task began, if any. finishObjectIDSplit creates
+// the lower child task first, so if any child task exists, the lower one
+// does, and its bounds are the split’s.
+func (verifier *Verifier) findObjectIDSplit(
 	ctx context.Context,
 	task *tasks.Task,
-	split tasks.OIDSplit,
-	rangeUpper bson.ObjectID,
-) error {
+) (option.Option[objectIDSplit], error) {
+	var splitOpt option.Option[objectIDSplit]
+
 	err := retry.New().WithCallback(
 		func(ctx context.Context, _ *retry.FuncInfo) error {
-			_, err := verifier.verificationTaskCollection().UpdateOne(
-				ctx,
-				bson.D{{"_id", task.PrimaryKey}},
-				bson.D{{"$set", bson.D{{"oid_split", split}}}},
-			)
+			var child tasks.Task
 
-			return err
+			err := verifier.verificationTaskCollection().FindOne(
+				ctx,
+				bson.D{
+					{"parent_task_id", task.PrimaryKey},
+					{"type", tasks.PartitionObjectIDs},
+				},
+				options.FindOne().SetSort(bson.D{
+					{"query_filter.partition._id.lowerBound", 1},
+				}),
+			).Decode(&child)
+			if errors.Is(err, mongo.ErrNoDocuments) {
+				splitOpt = option.None[objectIDSplit]()
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+
+			from, err := rawToObjectID(child.QueryFilter.Partition.Key.Lower)
+			if err != nil {
+				return errors.Wrapf(err, "reading child task %v’s lower bound", child.PrimaryKey)
+			}
+
+			mid, err := rawToObjectID(child.QueryFilter.Partition.Upper)
+			if err != nil {
+				return errors.Wrapf(err, "reading child task %v’s upper bound", child.PrimaryKey)
+			}
+
+			splitOpt = option.Some(objectIDSplit{from: from, mid: mid})
+
+			return nil
 		},
-		"recording task %v’s split",
+		"seeking task %v’s split tasks",
 		task.PrimaryKey,
 	).Run(ctx, verifier.logger)
-	if err != nil {
-		return err
-	}
 
-	task.OIDSplit = option.Some(split)
-
-	return verifier.finishObjectIDSplit(ctx, task, split, rangeUpper)
+	return splitOpt, err
 }
 
-// finishObjectIDSplit creates (if needed) the two child tasks for a recorded
-// split, then completes the parent task. It is idempotent.
+// finishObjectIDSplit creates (if needed) the two child tasks for a split,
+// then completes the parent task. It is idempotent.
+//
+// NB: This must create the lower child task first. See findObjectIDSplit.
 func (verifier *Verifier) finishObjectIDSplit(
 	ctx context.Context,
 	task *tasks.Task,
-	split tasks.OIDSplit,
+	split objectIDSplit,
 	rangeUpper bson.ObjectID,
 ) error {
 	for _, bounds := range [][2]bson.ObjectID{
-		{split.From, split.Mid},
-		{split.Mid, rangeUpper},
+		{split.from, split.mid},
+		{split.mid, rangeUpper},
 	} {
 		_, err := verifier.ensurePartitionObjectIDsTask(
 			ctx,
@@ -362,8 +397,8 @@ func (verifier *Verifier) finishObjectIDSplit(
 	verifier.logger.Debug().
 		Stringer("task", task.PrimaryKey).
 		Str("namespace", task.QueryFilter.Namespace).
-		Stringer("splitFrom", split.From).
-		Stringer("splitAt", split.Mid).
+		Stringer("splitFrom", split.from).
+		Stringer("splitAt", split.mid).
 		Stringer("rangeUpper", rangeUpper).
 		Msg("Split ObjectID partitioning range.")
 
