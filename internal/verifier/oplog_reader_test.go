@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/10gen/migration-verifier/chanutil"
 	"github.com/10gen/migration-verifier/contextplus"
 	"github.com/10gen/migration-verifier/internal/logger"
 	"github.com/10gen/migration-verifier/internal/util"
@@ -221,27 +222,49 @@ func (suite *IntegrationTestSuite) TestOplogReader_Documents() {
 	var lastResumeTokenTS bson.Timestamp
 
 	getBatch := func() eventBatch {
-		batch, isOpen := <-batchReceiver
-		suite.Require().True(isOpen, "channel should still be open")
+		for {
+			batchOpt, err := chanutil.ReadWithDoneCheck(ctx, batchReceiver)
+			suite.Require().NoError(err, "receive batch from channel")
 
-		rtTS, err := mbson.Lookup[bson.Timestamp](batch.resumeToken, "ts")
-		suite.Require().NoError(err)
+			batch, isOpen := batchOpt.Get()
+			suite.Require().True(isOpen, "channel should still be open")
 
-		lastResumeTokenTS = rtTS
+			rtTS, err := mbson.Lookup[bson.Timestamp](batch.resumeToken, "ts")
+			suite.Require().NoError(err)
 
-		suite.Require().False(
-			rtTS.Before(*lo.LastOrEmpty(batch.events).ClusterTime),
-			"resume token must not predate the last event",
-		)
+			lastResumeTokenTS = rtTS
 
-		return batch
+			// Skip empty batches (e.g., periodic no-op oplog entries)
+			if len(batch.events) == 0 {
+				continue
+			}
+
+			suite.Require().False(
+				rtTS.Before(*lo.Must(lo.Last(batch.events)).ClusterTime),
+				"resume token must not predate the last event",
+			)
+
+			return batch
+		}
 	}
 
 	eg, egCtx := contextplus.ErrGroup(ctx)
 	suite.Require().NoError(reader.start(egCtx, eg))
 
-	// NB: This should be the first event we see because the most
-	// recent op before this was for an out-filter namespace.
+	// Write a no-op to the oplog to ensure that the reader sends this to the
+	// channel as an empty batch.
+	suite.Require().NoError(
+		verifier.srcClient.Database("admin").RunCommand(
+			ctx,
+			bson.D{
+				{"appendOplogNote", 1},
+				{"data", bson.D{{"test", suite.T().Name()}}},
+			},
+		).Err(),
+	)
+
+	// NB: This should be the first event we see because, before it, the
+	// oplog has only a no-op and an op for an out-filter namespace.
 	suite.Run(
 		"insert one",
 		func() {
