@@ -1,6 +1,7 @@
 package verifier
 
 import (
+	"bytes"
 	"math/big"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -11,10 +12,7 @@ import (
 // hold.
 var (
 	minObjectID = bson.ObjectID{}
-	maxObjectID = bson.ObjectID{
-		0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-		0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-	}
+	maxObjectID = bson.ObjectID(bytes.Repeat([]byte{0xff}, len(bson.ObjectID{})))
 )
 
 // objectIDToBig interprets an ObjectID as a 96-bit big-endian unsigned

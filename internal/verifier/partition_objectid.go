@@ -73,19 +73,22 @@ func (verifier *Verifier) ProcessPartitionObjectIDsTask(
 		return errors.Wrapf(err, "reading task %v’s upper bound", task.PrimaryKey)
 	}
 
+	logEvent := verifier.logger.Debug().
+		Int("workerNum", workerNum).
+		Stringer("task", task.PrimaryKey).
+		Str("namespace", srcNs).
+		Stringer("lowerBound", task.QueryFilter.Partition.Key.Lower).
+		Stringer("upperBound", task.QueryFilter.Partition.Upper)
+
 	// A persisted split means that this task already finished partitioning.
 	// A restart may have interrupted it while it created its children.
 	if split, has := task.OIDSplit.Get(); has {
+		logEvent.Msg("Found persisted split point; finishing task.")
+
 		return verifier.finishObjectIDSplit(ctx, &task, split, rangeUpper)
 	}
 
-	verifier.logger.Debug().
-		Int("workerNum", workerNum).
-		Any("task", task.PrimaryKey).
-		Str("namespace", srcNs).
-		Stringer("lowerBound", task.QueryFilter.Partition.Key.Lower).
-		Stringer("upperBound", task.QueryFilter.Partition.Upper).
-		Msg("Partitioning ObjectID range.")
+	logEvent.Msg("Partitioning ObjectID range.")
 
 	var splitOpt option.Option[tasks.OIDSplit]
 
@@ -105,17 +108,24 @@ func (verifier *Verifier) ProcessPartitionObjectIDsTask(
 		return err
 	}
 
+	logEvent = verifier.logger.Debug().
+		Int("workerNum", workerNum).
+		Stringer("task", task.PrimaryKey).
+		Str("namespace", srcNs).
+		Stringer("lowerBound", task.QueryFilter.Partition.Key.Lower).
+		Stringer("upperBound", task.QueryFilter.Partition.Upper)
+
 	if split, has := splitOpt.Get(); has {
+		logEvent.
+			Int("partitionsCreated", defaultObjectIDSplitCheckInterval).
+			Stringer("task1LowerBound", split.From).
+			Stringer("task2LowerBound", split.Mid).
+			Msg("Splitting this task’s remaining ObjectID range to two new tasks.")
+
 		return verifier.persistAndFinishObjectIDSplit(ctx, &task, split, rangeUpper)
 	}
 
-	verifier.logger.Debug().
-		Int("workerNum", workerNum).
-		Any("task", task.PrimaryKey).
-		Str("namespace", srcNs).
-		Stringer("lowerBound", task.QueryFilter.Partition.Key.Lower).
-		Stringer("upperBound", task.QueryFilter.Partition.Upper).
-		Msg("Done partitioning ObjectID range.")
+	logEvent.Msg("Done partitioning ObjectID range.")
 
 	task.Status = tasks.Completed
 
@@ -350,11 +360,11 @@ func (verifier *Verifier) finishObjectIDSplit(
 	}
 
 	verifier.logger.Debug().
-		Any("task", task.PrimaryKey).
+		Stringer("task", task.PrimaryKey).
 		Str("namespace", task.QueryFilter.Namespace).
-		Any("splitFrom", split.From).
-		Any("splitAt", split.Mid).
-		Any("rangeUpper", rangeUpper).
+		Stringer("splitFrom", split.From).
+		Stringer("splitAt", split.Mid).
+		Stringer("rangeUpper", rangeUpper).
 		Msg("Split ObjectID partitioning range.")
 
 	task.Status = tasks.Completed
