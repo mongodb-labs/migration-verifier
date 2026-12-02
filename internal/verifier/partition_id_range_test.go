@@ -575,10 +575,14 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_Split() {
 	verifier.objectIDSplitCheckInterval = 5
 
 	// As createIDPartitioningTasks does, end the range at the greatest
-	// existing ObjectID.
-	greatestOID, err := verifier.findGreatestObjectID(ctx, coll)
-	suite.Require().NoError(err)
-	rangeUpper := bsontools.ToRawValue(greatestOID.MustGet())
+	// existing ObjectID. (This doesn’t use findGreatestObjectID because that
+	// reads from a secondary, which may lag.)
+	rangeUpper := bsontools.ToRawValue(
+		lo.MaxBy(
+			ids,
+			func(a, b bson.ObjectID) bool { return bytes.Compare(a[:], b[:]) > 0 },
+		),
+	)
 
 	_, err = verifier.ensurePartitionObjectIDsTask(
 		ctx,
