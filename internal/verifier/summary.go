@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/10gen/migration-verifier/contextplus"
 	"github.com/10gen/migration-verifier/history"
 	"github.com/10gen/migration-verifier/internal/logger"
 	"github.com/10gen/migration-verifier/internal/reportutils"
@@ -31,6 +30,7 @@ import (
 	"github.com/samber/lo"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 const (
@@ -354,55 +354,47 @@ func FetchMismatchTasksAndIncompleteCount(
 	taskTypes mapset.Set[tasks.Type],
 	generation int,
 ) ([]tasks.Task, int64, error) {
-	var mismatchTasks []tasks.Task
+	var mismatchTasks, allTasks []tasks.Task
 	var incompleteCount int64
 
-	baseFilter := bson.D{
-		{"generation", generation},
-		{"type", bson.D{{"$in", taskTypes.ToSlice()}}},
-	}
-
 	err := retry.New().WithCallback(
-		func(ctxIn context.Context, _ *retry.FuncInfo) error {
+		func(ctx context.Context, _ *retry.FuncInfo) error {
 			// Discard any results from a prior, failed attempt.
 			mismatchTasks = nil
+			incompleteCount = 0
 
-			eg, ctx := contextplus.ErrGroup(ctxIn)
+			// NB: A single query ensures that a task whose status changes
+			// concurrently still counts as either mismatched or incomplete.
+			cur, err := coll.Find(
+				ctx,
+				bson.D{
+					{"generation", generation},
+					{"type", bson.D{{"$in", taskTypes.ToSlice()}}},
+				},
+				options.Find().SetProjection(
+					bson.D{
+						{"_id", 0},
+						{"status", 1},
+					},
+				),
+			)
+			if err != nil {
+				return errors.Wrap(err, "finding tasks")
+			}
 
-			eg.Go(func() error {
-				cur, err := coll.Find(
-					ctx,
-					append(
-						slices.Clone(baseFilter),
-						bson.E{"status", bson.D{{"$in", mismatchStatuses.ToSlice()}}},
-					),
-				)
-				if err != nil {
-					return errors.Wrap(err, "finding mismatch tasks")
+			if err := cur.All(ctx, &allTasks); err != nil {
+				return errors.Wrap(err, "reading tasks")
+			}
+
+			for _, t := range allTasks {
+				if mismatchStatuses.Contains(t.Status) {
+					mismatchTasks = append(mismatchTasks, t)
+				} else if t.Status != tasks.Completed {
+					incompleteCount++
 				}
+			}
 
-				if err := cur.All(ctx, &mismatchTasks); err != nil {
-					return errors.Wrap(err, "reading mismatch tasks")
-				}
-				return nil
-			})
-
-			eg.Go(func() error {
-				var err error
-				incompleteCount, err = coll.CountDocuments(
-					ctx,
-					append(
-						slices.Clone(baseFilter),
-						bson.E{"status", bson.D{{
-							"$nin",
-							finishedStatuses.ToSlice(),
-						}}},
-					),
-				)
-				return errors.Wrap(err, "counting incomplete tasks")
-			})
-
-			return eg.Wait()
+			return nil
 		},
 		"fetching generation %d’s mismatch & incomplete %v tasks",
 		generation,

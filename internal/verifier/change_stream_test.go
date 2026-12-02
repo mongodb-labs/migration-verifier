@@ -20,6 +20,7 @@ import (
 	"github.com/10gen/migration-verifier/mbson"
 	"github.com/10gen/migration-verifier/mslices"
 	"github.com/10gen/migration-verifier/mstrings"
+	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog"
@@ -1272,7 +1273,7 @@ func (suite *IntegrationTestSuite) TestCursorKilledResilience() {
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
-		mslices.Of(tasks.VerifyDocuments),
+		mapset.NewSet(tasks.VerifyDocuments),
 		verifier.generation,
 	)
 	suite.Require().NoError(err)
@@ -1322,7 +1323,7 @@ func (suite *IntegrationTestSuite) testInsertsBeforeWritesOff(docsCount int) {
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
-		mslices.Of(tasks.VerifyDocuments),
+		mapset.NewSet(tasks.VerifyDocuments),
 		generation,
 	)
 	suite.Require().NoError(err)
