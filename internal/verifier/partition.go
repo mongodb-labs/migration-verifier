@@ -21,7 +21,10 @@ import (
 
 var (
 	minOID = bsontools.ToRawValue(bson.ObjectID{})
-	maxOID = bsontools.ToRawValue(bson.ObjectID(bytes.Repeat([]byte{0xff}, len(bson.ObjectID{}))))
+	maxOID = bson.RawValue{
+		Type:  bson.TypeObjectID,
+		Value: bytes.Repeat([]byte{0xff}, len(bson.ObjectID{})),
+	}
 
 	// idPartitionRanges are the _id ranges into which a collection’s
 	// generation-0 partitioning is split. Each range gets its own
@@ -136,6 +139,7 @@ func (verifier *Verifier) ProcessPartitionIDRangeTask(
 
 // findLatestPartitionUpperBound returns the highest upper bound among
 // the verify-documents tasks that the referent partitionIDRange task created.
+// This lets us resume partitioning from where we last stopped.
 func (verifier *Verifier) findLatestPartitionUpperBound(
 	ctx context.Context,
 	parentTaskID bson.ObjectID,

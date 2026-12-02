@@ -64,7 +64,7 @@ func perNsStatsPipeline(generation int) mongo.Pipeline {
 			{"partitionAdded", oneIf(isDocsTaskWithStatus(tasks.Added))},
 			{"partitionProcessing", oneIf(isDocsTaskWithStatus(tasks.Processing))},
 			{"partitionDone", oneIf(isFinishedDocsTask)},
-			{"taskPending", oneIf(expr.In("$status", tasks.Added, tasks.Processing))},
+			{"tasksPending", oneIf(expr.In("$status", tasks.Added, tasks.Processing))},
 
 			// If (and only if) a verify-docs task is finished, its
 			// documents are done. In generation 0 we don’t actually
@@ -125,7 +125,7 @@ func perNsStatsPipeline(generation int) mongo.Pipeline {
 			{"partitionsAdded", accum.Sum{"$partitionAdded"}},
 			{"partitionsProcessing", accum.Sum{"$partitionProcessing"}},
 			{"partitionsDone", accum.Sum{"$partitionDone"}},
-			{"tasksPending", accum.Sum{"$taskPending"}},
+			{"tasksPending", accum.Sum{"$tasksPending"}},
 		}}},
 		{{"$sort", bson.D{{"_id", 1}}}},
 	}

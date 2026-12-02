@@ -211,8 +211,8 @@ func (verifier *Verifier) insertPartitionVerificationTask(
 	return &task, err
 }
 
-// ensurePartitionIDRangeTask creates a generation-0 task to partition the
-// given namespace’s _id range. The range is stored in the task’s
+// ensurePartitionIDRangeTask creates (or reuses) a generation-0 task to
+// partition the given namespace’s _id range. The range is stored in the task’s
 // partition. If a task for the same namespace & lower bound already
 // exists, this does nothing. That makes it safe to call this more than
 // once for the same range (e.g., if a collection task is retried).
