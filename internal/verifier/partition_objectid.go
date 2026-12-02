@@ -44,11 +44,9 @@ import (
 //     tasks, a prior attempt began to split, and the lower child’s bounds are
 //     the split’s. The task then finishes that split rather than partition
 //     again.
-//   - Otherwise a task partitions its range from its lower bound. Within one
-//     attempt, retries resume from the last partition created. A restart,
-//     though, starts over, so its partitions may duplicate a prior attempt’s.
-//     Because a task splits after objectIDSplitCheckInterval partitions, that
-//     duplicates at most that many partitions.
+//   - Otherwise a task resumes from the greatest upper bound among the
+//     partitions that it created (findLatestPartitionUpperBound). This
+//     happens on every retry as well as on restart.
 //   - On restart, in-progress partitionObjectIDs tasks simply return to
 //     “added”; nothing is deleted.
 
@@ -61,19 +59,6 @@ const defaultObjectIDSplitCheckInterval = 100
 // upper bound]. (Partition bounds are inclusive.)
 type objectIDSplit struct {
 	from, mid bson.ObjectID
-}
-
-// objectIDPartitioningProgress tracks a partitionObjectIDs task’s
-// partitioning across retries.
-type objectIDPartitioningProgress struct {
-	// cur is the last-created partition’s upper bound, or the task’s lower
-	// bound if the task has created no partitions.
-	cur bson.ObjectID
-
-	// sinceCheck counts the partitions created since the last split check.
-	sinceCheck int
-
-	partitionsCount int
 }
 
 // ProcessPartitionObjectIDsTask processes a partitionObjectIDs task.
@@ -91,11 +76,6 @@ func (verifier *Verifier) ProcessPartitionObjectIDsTask(
 	)
 
 	srcNs := task.QueryFilter.Namespace
-
-	rangeLower, err := rawToObjectID(task.QueryFilter.Partition.Key.Lower)
-	if err != nil {
-		return errors.Wrapf(err, "reading task %v’s lower bound", task.PrimaryKey)
-	}
 
 	rangeUpper, err := rawToObjectID(task.QueryFilter.Partition.Upper)
 	if err != nil {
@@ -124,14 +104,12 @@ func (verifier *Verifier) ProcessPartitionObjectIDsTask(
 
 	logEvent.Msg("Partitioning ObjectID range.")
 
-	progress := objectIDPartitioningProgress{cur: rangeLower}
-
 	var splitOpt option.Option[objectIDSplit]
 
 	err = retry.New().WithCallback(
 		func(ctx context.Context, fi *retry.FuncInfo) error {
 			var err error
-			splitOpt, err = verifier.partitionObjectIDsRetryable(ctx, fi, &task, &progress)
+			splitOpt, err = verifier.partitionObjectIDsRetryable(ctx, fi, task)
 
 			return err
 		},
@@ -149,8 +127,7 @@ func (verifier *Verifier) ProcessPartitionObjectIDsTask(
 		Stringer("task", task.PrimaryKey).
 		Str("namespace", srcNs).
 		Stringer("lowerBound", task.QueryFilter.Partition.Key.Lower).
-		Stringer("upperBound", task.QueryFilter.Partition.Upper).
-		Int("partitionsCreated", progress.partitionsCount)
+		Stringer("upperBound", task.QueryFilter.Partition.Upper)
 
 	if split, has := splitOpt.Get(); has {
 		logEvent.
@@ -173,27 +150,48 @@ func (verifier *Verifier) ProcessPartitionObjectIDsTask(
 }
 
 // partitionObjectIDsRetryable creates the given partitionObjectIDs task’s
-// partitions, starting from progress.cur and advancing progress as it goes.
-// It returns early, with a split, if the task should split the rest of its
-// range.
+// partitions, resuming from the last one that it created. It returns early,
+// with a split, if the task should split the rest of its range.
 func (verifier *Verifier) partitionObjectIDsRetryable(
 	ctx context.Context,
 	fi *retry.FuncInfo,
-	task *tasks.Task,
-	progress *objectIDPartitioningProgress,
+	task tasks.Task,
 ) (option.Option[objectIDSplit], error) {
-	srcColl := verifier.srcClientCollection(task)
+	srcColl := verifier.srcClientCollection(&task)
 	srcNs := FullName(srcColl)
+
+	cur, err := rawToObjectID(task.QueryFilter.Partition.Key.Lower)
+	if err != nil {
+		return option.None[objectIDSplit](), errors.Wrapf(err, "reading task %v’s lower bound", task.PrimaryKey)
+	}
 
 	rangeUpper, err := rawToObjectID(task.QueryFilter.Partition.Upper)
 	if err != nil {
 		return option.None[objectIDSplit](), errors.Wrapf(err, "reading task %v’s upper bound", task.PrimaryKey)
 	}
 
-	// If a prior try created the range’s final partition, then there’s
-	// nothing more to do.
-	if progress.cur == rangeUpper {
-		return option.None[objectIDSplit](), nil
+	resumeFromOpt, err := verifier.findLatestPartitionUpperBound(ctx, task.PrimaryKey)
+	if err != nil {
+		return option.None[objectIDSplit](), err
+	}
+
+	if resumeFrom, has := resumeFromOpt.Get(); has {
+		cur, err = rawToObjectID(resumeFrom)
+		if err != nil {
+			return option.None[objectIDSplit](), errors.Wrapf(err, "reading task %v’s resume point", task.PrimaryKey)
+		}
+
+		// If the range’s final partition already exists, then there’s
+		// nothing more to do.
+		if cur == rangeUpper {
+			return option.None[objectIDSplit](), nil
+		}
+
+		verifier.logger.Info().
+			Any("task", task.PrimaryKey).
+			Str("namespace", srcNs).
+			Any("resumeFrom", cur).
+			Msg("Resuming partitioning from last-created partition’s upper bound.")
 	}
 
 	collBytes, docsCount, err := partitions.GetSizeAndDocumentCount(ctx, verifier.logger, srcColl)
@@ -201,14 +199,16 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 		return option.None[objectIDSplit](), errors.Wrapf(err, "getting %#q’s size", srcNs)
 	}
 
-	// insertPartition creates a partition from progress.cur to upper, then
-	// advances progress.cur to upper.
+	partitionsCount := 0
+
+	// insertPartition creates a partition from cur to upper, then advances
+	// cur to upper.
 	insertPartition := func(upper bson.ObjectID) error {
 		_, err := verifier.insertPartitionVerificationTask(
 			ctx,
 			&partitions.Partition{
 				Key: partitions.PartitionKey{
-					Lower: bsontools.ToRawValue(progress.cur),
+					Lower: bsontools.ToRawValue(cur),
 				},
 				Ns:    task.QueryFilter.Partition.Ns,
 				Upper: bsontools.ToRawValue(upper),
@@ -218,13 +218,13 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 			option.Some(task.PrimaryKey),
 		)
 		if err != nil {
-			return errors.Wrapf(err, "inserting partition task (%v to %v) for %#q", progress.cur, upper, srcNs)
+			return errors.Wrapf(err, "inserting partition task (%v to %v) for %#q", cur, upper, srcNs)
 		}
 
-		progress.cur = upper
-		progress.partitionsCount++
+		cur = upper
+		partitionsCount++
 
-		fi.NoteSuccess("inserted partition #%d", progress.partitionsCount)
+		fi.NoteSuccess("inserted partition #%d", partitionsCount)
 
 		return nil
 	}
@@ -237,7 +237,7 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 	pipeline := appendSampleRateStage(
 		mongo.Pipeline{
 			{{"$match", bson.D{{"_id", bson.D{
-				{"$gt", progress.cur},
+				{"$gt", cur},
 				{"$lte", rangeUpper},
 			}}}}},
 			// NB: $sort MUST precede $project in order to avoid a blocking
@@ -264,6 +264,8 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 	defer cursor.Close(ctx)
 	cursor.SetBatchSize(1)
 
+	sinceCheck := 0
+
 	for cursor.Next(ctx) {
 		boundary, err := bsontools.RawLookup[bson.ObjectID](cursor.Current, "_id")
 		if err != nil {
@@ -274,19 +276,19 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 			return option.None[objectIDSplit](), err
 		}
 
-		progress.sinceCheck++
+		sinceCheck++
 
-		if progress.sinceCheck < verifier.objectIDSplitCheckInterval {
+		if sinceCheck < verifier.objectIDSplitCheckInterval {
 			continue
 		}
 
-		progress.sinceCheck = 0
+		sinceCheck = 0
 
 		// A midpoint equal to cur would leave the rest of the range
 		// unsplit. That only happens if rangeUpper is at most 1 past cur.
-		mid := objectIDMidpoint(progress.cur, rangeUpper)
-		if mid != progress.cur {
-			return option.Some(objectIDSplit{from: progress.cur, mid: mid}), nil
+		mid := objectIDMidpoint(cur, rangeUpper)
+		if mid != cur {
+			return option.Some(objectIDSplit{from: cur, mid: mid}), nil
 		}
 	}
 
@@ -294,7 +296,7 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 		return option.None[objectIDSplit](), errors.Wrapf(cursor.Err(), "iterating %#q’s ObjectID sampling cursor", srcNs)
 	}
 
-	if progress.cur != rangeUpper {
+	if cur != rangeUpper {
 		if err := insertPartition(rangeUpper); err != nil {
 			return option.None[objectIDSplit](), err
 		}

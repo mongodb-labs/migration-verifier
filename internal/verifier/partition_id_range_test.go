@@ -424,9 +424,7 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_Resume() {
 	)
 }
 
-// TestPartitionObjectIDs_Restart checks that a partitionObjectIDs task that
-// restarts partitions its whole range again.
-func (suite *IntegrationTestSuite) TestPartitionObjectIDs_Restart() {
+func (suite *IntegrationTestSuite) TestPartitionObjectIDs_Resume() {
 	ctx := suite.T().Context()
 
 	verifier := suite.BuildVerifier()
@@ -475,45 +473,20 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_Restart() {
 	)
 	suite.Require().NoError(err)
 
-	// Simulate an interrupted attempt that created a single partition.
-	stale, err := verifier.insertPartitionVerificationTask(
-		ctx,
-		&partitions.Partition{
-			Key:   rootTask.QueryFilter.Partition.Key,
-			Ns:    rootTask.QueryFilter.Partition.Ns,
-			Upper: resumeFrom,
+	suite.assertPartitioningResumes(
+		verifier,
+		rootTask,
+		resumeFrom,
+		func(task tasks.Task) error {
+			return verifier.ProcessPartitionObjectIDsTask(ctx, 0, task)
 		},
-		nil,
-		ns,
-		option.Some(rootTask.PrimaryKey),
 	)
-	suite.Require().NoError(err)
-
-	suite.Require().NoError(verifier.ProcessPartitionObjectIDsTask(ctx, 0, rootTask))
-
-	updated := suite.findTasksByFilter(verifier, bson.D{{"_id", rootTask.PrimaryKey}})
-	suite.Require().Len(updated, 1)
-	suite.Assert().Equal(tasks.Completed, updated[0].Status)
 
 	suite.Assert().Len(
 		suite.findTasks(verifier, ns, tasks.PartitionObjectIDs),
 		1,
 		"too few partitions to split",
 	)
-
-	// The prior attempt’s partition remains, and the new attempt’s
-	// partitions tile the whole range.
-	children := suite.findChildPartitionTasks(verifier, rootTask.PrimaryKey)
-
-	fresh := lo.Reject(
-		children,
-		func(t tasks.Task, _ int) bool { return t.PrimaryKey == stale.PrimaryKey },
-	)
-	suite.Require().Len(fresh, len(children)-1, "prior attempt’s partition should remain")
-	suite.Require().GreaterOrEqual(len(fresh), 2, "should create multiple partitions")
-
-	suite.assertTiling(fresh, minOID, maxOID)
-	suite.assertPartitionsCoverDocs(verifier, fresh, len(ids))
 }
 
 // assertPartitioningResumes simulates an interrupted attempt to process the
@@ -686,8 +659,8 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_Split() {
 }
 
 // TestPartitionObjectIDs_InterruptAndResume checks that parallel ObjectID
-// partitioning, even across a verifier restart, yields partitions that cover
-// every document. (A restart may duplicate some partitions.)
+// partitioning, even across a verifier restart, yields partitions that
+// exactly tile the _id space.
 func (suite *IntegrationTestSuite) TestPartitionObjectIDs_InterruptAndResume() {
 	ctx := suite.T().Context()
 
@@ -785,7 +758,7 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_InterruptAndResume() {
 
 	partitionTasks := suite.findTasksByFilter(verifier, docTasksFilter)
 
-	suite.assertPartitionsCoverDocs(verifier, partitionTasks, len(docs))
+	suite.assertTiling(partitionTasks, minKey, maxKey)
 
 	for _, task := range partitionTasks {
 		suite.Assert().Equal(
