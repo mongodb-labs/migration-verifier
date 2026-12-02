@@ -1269,7 +1269,7 @@ func (suite *IntegrationTestSuite) TestCursorKilledResilience() {
 
 	suite.Require().NoError(verifierRunner.Await())
 
-	failedTasks, incompleteCount, err := FetchMismatchTasksAndIncompleteCount(
+	mismatchCount, incompleteCount, err := CountMismatchAndIncompleteTasks(
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
@@ -1279,7 +1279,7 @@ func (suite *IntegrationTestSuite) TestCursorKilledResilience() {
 	suite.Require().NoError(err)
 
 	suite.Assert().Zero(incompleteCount, "no incomplete tasks")
-	suite.Require().Len(failedTasks, 1, "expect one failed task")
+	suite.Require().EqualValues(1, mismatchCount, "expect one failed task")
 }
 
 func (suite *IntegrationTestSuite) TestManyInsertsBeforeWritesOff() {
@@ -1319,7 +1319,7 @@ func (suite *IntegrationTestSuite) testInsertsBeforeWritesOff(docsCount int) {
 	suite.Require().NoError(verifierRunner.Await())
 
 	generation := verifier.generation
-	failedTasks, incompleteCount, err := FetchMismatchTasksAndIncompleteCount(
+	_, incompleteCount, err := CountMismatchAndIncompleteTasks(
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
@@ -1329,6 +1329,19 @@ func (suite *IntegrationTestSuite) testInsertsBeforeWritesOff(docsCount int) {
 	suite.Require().NoError(err)
 
 	suite.Require().Zero(incompleteCount, "all tasks should be finished")
+
+	cursor, err := verifier.verificationTaskCollection().Find(
+		ctx,
+		bson.D{
+			{"generation", generation},
+			{"type", tasks.VerifyDocuments},
+			{"status", bson.D{{"$in", mismatchStatuses.ToSlice()}}},
+		},
+	)
+	suite.Require().NoError(err)
+
+	var failedTasks []tasks.Task
+	suite.Require().NoError(cursor.All(ctx, &failedTasks))
 
 	totalFailed := lo.Reduce(
 		failedTasks,

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/10gen/migration-verifier/agg/accum"
 	"github.com/10gen/migration-verifier/history"
 	"github.com/10gen/migration-verifier/internal/logger"
 	"github.com/10gen/migration-verifier/internal/reportutils"
@@ -24,13 +25,13 @@ import (
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
 	"github.com/10gen/migration-verifier/mslices"
 	mapset "github.com/deckarep/golang-set/v2"
+	"github.com/mongodb-labs/migration-tools/mongotools/expr"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/olekukonko/tablewriter"
 	"github.com/pkg/errors"
 	"github.com/samber/lo"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 const (
@@ -49,7 +50,7 @@ const (
 func (verifier *Verifier) reportCollectionMetadataMismatches(ctx context.Context, out io.Writer) (bool, bool, error) {
 	generation, _ := verifier.getGeneration()
 
-	failedTasks, incompleteTasksCount, err := FetchMismatchTasksAndIncompleteCount(
+	mismatchCount, incompleteCount, err := CountMismatchAndIncompleteTasks(
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
@@ -60,9 +61,9 @@ func (verifier *Verifier) reportCollectionMetadataMismatches(ctx context.Context
 		return false, false, err
 	}
 
-	anyAreIncomplete := incompleteTasksCount > 0
+	anyAreIncomplete := incompleteCount > 0
 
-	if len(failedTasks) == 0 {
+	if mismatchCount == 0 {
 		return false, anyAreIncomplete, nil
 	}
 
@@ -119,7 +120,7 @@ func (verifier *Verifier) reportCollectionMetadataMismatches(ctx context.Context
 func (verifier *Verifier) reportDocumentMismatches(ctx context.Context, strBuilder *strings.Builder) (option.Option[time.Duration], bool, error) {
 	generation, _ := verifier.getGeneration()
 
-	failedTasks, incompleteTasksCount, err := FetchMismatchTasksAndIncompleteCount(
+	mismatchCount, incompleteCount, err := CountMismatchAndIncompleteTasks(
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
@@ -130,9 +131,9 @@ func (verifier *Verifier) reportDocumentMismatches(ctx context.Context, strBuild
 		return option.None[time.Duration](), false, err
 	}
 
-	anyAreIncomplete := incompleteTasksCount > 0
+	anyAreIncomplete := incompleteCount > 0
 
-	if len(failedTasks) == 0 {
+	if mismatchCount == 0 {
 		// Nothing has failed/mismatched, so there’s nothing to print.
 		return option.None[time.Duration](), anyAreIncomplete, nil
 	}
@@ -344,64 +345,83 @@ func (verifier *Verifier) reportDocumentMismatches(ctx context.Context, strBuild
 	return longestDurationOpt, anyAreIncomplete, nil
 }
 
-// FetchMismatchTasksAndIncompleteCount returns the tasks marked mismatched
-// for the given generation & task types, and the # of incomplete tasks of
-// those types.
-func FetchMismatchTasksAndIncompleteCount(
+// CountMismatchAndIncompleteTasks returns the numbers of mismatched &
+// incomplete tasks for the given generation & task types.
+func CountMismatchAndIncompleteTasks(
 	ctx context.Context,
 	logger *logger.Logger,
 	coll *mongo.Collection,
 	taskTypes mapset.Set[tasks.Type],
 	generation int,
-) ([]tasks.Task, int64, error) {
-	var mismatchTasks, allTasks []tasks.Task
-	var incompleteCount int64
+) (int64, int64, error) {
+	var mismatchCount, incompleteCount int64
 
 	err := retry.New().WithCallback(
 		func(ctx context.Context, _ *retry.FuncInfo) error {
 			// Discard any results from a prior, failed attempt.
-			mismatchTasks = nil
+			mismatchCount = 0
 			incompleteCount = 0
 
 			// NB: A single query ensures that a task whose status changes
 			// concurrently still counts as either mismatched or incomplete.
-			cur, err := coll.Find(
+			cursor, err := coll.Aggregate(
 				ctx,
-				bson.D{
-					{"generation", generation},
-					{"type", bson.D{{"$in", taskTypes.ToSlice()}}},
+				mongo.Pipeline{
+					{{"$match", bson.D{
+						{"generation", generation},
+						{"type", bson.D{{"$in", taskTypes.ToSlice()}}},
+					}}},
+					{{"$group", bson.D{
+						{"_id", nil},
+						{"mismatch", accum.Sum{expr.Cond{
+							If:   expr.In("$status", mismatchStatuses.ToSlice()...),
+							Then: 1,
+							Else: 0,
+						}}},
+						{"incomplete", accum.Sum{expr.Cond{
+							If:   expr.Ne{"$status", tasks.Completed},
+							Then: 1,
+							Else: 0,
+						}}},
+					}}},
 				},
-				options.Find().SetProjection(
-					bson.D{
-						{"_id", 0},
-						{"status", 1},
-					},
-				),
 			)
 			if err != nil {
-				return errors.Wrap(err, "finding tasks")
+				return errors.Wrap(err, "counting tasks by status")
 			}
 
-			if err := cur.All(ctx, &allTasks); err != nil {
-				return errors.Wrap(err, "reading tasks")
+			var counts []struct {
+				Mismatch   int64 `bson:"mismatch"`
+				Incomplete int64 `bson:"incomplete"`
 			}
 
-			for _, t := range allTasks {
-				if mismatchStatuses.Contains(t.Status) {
-					mismatchTasks = append(mismatchTasks, t)
-				} else if t.Status != tasks.Completed {
-					incompleteCount++
-				}
+			if err := cursor.All(ctx, &counts); err != nil {
+				return errors.Wrap(err, "reading task counts by status")
+			}
+
+			switch len(counts) {
+			case 0:
+				// No results, leave counts as zero.
+			case 1:
+				mismatchCount = counts[0].Mismatch
+				incompleteCount = counts[0].Incomplete
+			default:
+				lo.Assertf(
+					false,
+					"expected at most one group result (got %d)",
+					len(counts),
+				)
+
 			}
 
 			return nil
 		},
-		"fetching generation %d’s mismatch & incomplete %v tasks",
+		"counting generation %d’s mismatch & incomplete %v tasks",
 		generation,
 		taskTypes.ToSlice(),
 	).Run(ctx, logger)
 
-	return mismatchTasks, incompleteCount, err
+	return mismatchCount, incompleteCount, err
 }
 
 type comparisonStatistics struct {
