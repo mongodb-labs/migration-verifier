@@ -25,7 +25,6 @@ import (
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
 	"github.com/10gen/migration-verifier/mslices"
 	mapset "github.com/deckarep/golang-set/v2"
-	"github.com/mongodb-labs/migration-tools/mongotools/expr"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/olekukonko/tablewriter"
 	"github.com/pkg/errors"
@@ -372,17 +371,8 @@ func CountMismatchAndIncompleteTasks(
 						{"type", bson.D{{"$in", taskTypes.ToSlice()}}},
 					}}},
 					{{"$group", bson.D{
-						{"_id", nil},
-						{"mismatch", accum.Sum{expr.Cond{
-							If:   expr.In("$status", mismatchStatuses.ToSlice()...),
-							Then: 1,
-							Else: 0,
-						}}},
-						{"incomplete", accum.Sum{expr.Cond{
-							If:   expr.Ne{"$status", tasks.Completed},
-							Then: 1,
-							Else: 0,
-						}}},
+						{"_id", "$status"},
+						{"count", accum.Sum{1}},
 					}}},
 				},
 			)
@@ -390,28 +380,21 @@ func CountMismatchAndIncompleteTasks(
 				return errors.Wrap(err, "counting tasks by status")
 			}
 
-			var counts []struct {
-				Mismatch   int64 `bson:"mismatch"`
-				Incomplete int64 `bson:"incomplete"`
+			var countsByStatus []struct {
+				Status tasks.Status `bson:"_id"`
+				Count  int64        `bson:"count"`
 			}
 
-			if err := cursor.All(ctx, &counts); err != nil {
+			if err := cursor.All(ctx, &countsByStatus); err != nil {
 				return errors.Wrap(err, "reading task counts by status")
 			}
 
-			switch len(counts) {
-			case 0:
-				// No results, leave counts as zero.
-			case 1:
-				mismatchCount = counts[0].Mismatch
-				incompleteCount = counts[0].Incomplete
-			default:
-				lo.Assertf(
-					false,
-					"expected at most one group result (got %d)",
-					len(counts),
-				)
-
+			for _, sc := range countsByStatus {
+				if mismatchStatuses.Contains(sc.Status) {
+					mismatchCount += sc.Count
+				} else if sc.Status != tasks.Completed {
+					incompleteCount += sc.Count
+				}
 			}
 
 			return nil
