@@ -1725,7 +1725,7 @@ func (verifier *Verifier) partitionCollection(
 	switch schemeToUse {
 	case partitions.SchemeID:
 		if verifier.srcHasSampleRate() {
-			tasksCount, err := verifier.createIDPartitioningTasks(
+			err := verifier.createIDPartitioningTasks(
 				ctx,
 				task,
 				shardKeyFields,
@@ -1738,7 +1738,6 @@ func (verifier *Verifier) partitionCollection(
 				Int("workerNum", workerNum).
 				Any("task", task.PrimaryKey).
 				Str("namespace", srcNs).
-				Int("tasksCount", tasksCount).
 				Msg("Created _id-partitioning tasks.")
 
 			return nil

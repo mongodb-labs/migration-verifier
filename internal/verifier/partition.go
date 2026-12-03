@@ -45,7 +45,7 @@ func (verifier *Verifier) createIDPartitioningTasks(
 	ctx context.Context,
 	task *tasks.Task,
 	shardKeyFields []string,
-) (int, error) {
+) error {
 	srcColl := verifier.srcClientCollection(task)
 	dstNs := FullName(verifier.dstClientCollection(task))
 
@@ -64,7 +64,7 @@ func (verifier *Verifier) createIDPartitioningTasks(
 
 	greatestOID, err := verifier.findGreatestObjectID(ctx, srcColl)
 	if err != nil {
-		return 0, errors.Wrapf(err, "seeking %#q’s greatest ObjectID _id", FullName(srcColl))
+		return errors.Wrapf(err, "seeking %#q’s greatest ObjectID _id", FullName(srcColl))
 	}
 
 	rootTask, err := verifier.ensurePartitionObjectIDsTask(
@@ -75,7 +75,7 @@ func (verifier *Verifier) createIDPartitioningTasks(
 		task.PrimaryKey,
 	)
 	if err != nil {
-		return 0, errors.Wrapf(
+		return errors.Wrapf(
 			err,
 			"creating %#q’s root %#q task",
 			FullName(srcColl),
@@ -102,7 +102,7 @@ func (verifier *Verifier) createIDPartitioningTasks(
 			task.PrimaryKey,
 		)
 		if err != nil {
-			return 0, errors.Wrapf(
+			return errors.Wrapf(
 				err,
 				"creating %#q task for %#q (%v to %v)",
 				tasks.PartitionIDRange,
@@ -113,7 +113,7 @@ func (verifier *Verifier) createIDPartitioningTasks(
 		}
 	}
 
-	return 1 + len(idRanges), nil
+	return nil
 }
 
 // ProcessPartitionIDRangeTask processes a partitionIDRange task.
@@ -167,9 +167,9 @@ func (verifier *Verifier) ProcessPartitionIDRangeTask(
 	)
 }
 
-// findLatestPartitionUpperBound returns the highest upper bound among
-// the verify-documents tasks that the referent partitionIDRange task created.
-// This lets us resume partitioning from where we last stopped.
+// findLatestPartitionUpperBound returns the highest upper bound among the
+// verify-documents tasks created by the partitioning task with the given
+// task ID. This lets us resume partitioning from where we last stopped.
 func (verifier *Verifier) findLatestPartitionUpperBound(
 	ctx context.Context,
 	parentTaskID bson.ObjectID,
@@ -179,8 +179,8 @@ func (verifier *Verifier) findLatestPartitionUpperBound(
 		bson.D{
 			{"parent_task_id", parentTaskID},
 
-			// A partitionObjectIDs task’s child tasks also have a
-			// parent_task_id. Those aren’t partitions, though.
+			// partitionObjectIDs tasks create both verify-documents and
+			// other partitionObjectIDs tasks. We specifically need the former.
 			{"type", tasks.VerifyDocuments},
 		},
 		options.FindOne().
@@ -256,12 +256,15 @@ func (verifier *Verifier) createPartitionTasksWithSampleRateRetryable(
 		{{"$project", bson.D{{"_id", 1}}}},
 	}
 
-	resumeFromOpt, err := verifier.findLatestPartitionUpperBound(ctx, task.PrimaryKey)
+	// If this is a retry, we want to resume from the last-created partition’s
+	// upper bound. That way we avoid duplicated work. It also means that if,
+	// for some reason, partitioning *always* fails midway, we still make progress.
+	latestUpper, err := verifier.findLatestPartitionUpperBound(ctx, task.PrimaryKey)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("find latest partition upper bound: %w", err)
 	}
 
-	if resumeFrom, has := resumeFromOpt.Get(); has {
+	if resumeFrom, has := latestUpper.Get(); has {
 		// If the range’s final partition already exists, then there’s
 		// nothing more to do.
 		if resumeFrom.Equal(rangeUpper) {
@@ -269,16 +272,16 @@ func (verifier *Verifier) createPartitionTasksWithSampleRateRetryable(
 		}
 
 		verifier.logger.Info().
-			Any("task", task.PrimaryKey).
+			Stringer("task", task.PrimaryKey).
 			Str("namespace", srcNs).
-			Any("resumeFrom", resumeFrom).
+			Stringer("resumeFrom", resumeFrom).
 			Msg("Resuming partitioning from last-created partition’s upper bound.")
 	}
 
 	// We want to create partitions starting where we left off. So use
 	// the last-created partition’s upper bound, if there is one, as our
 	// new lower bound.
-	lowerBound := resumeFromOpt.OrElse(rangeLower)
+	lowerBound := latestUpper.OrElse(rangeLower)
 
 	predicates, err := partitions.FilterIdBounds(
 		verifier.srcClusterInfo,

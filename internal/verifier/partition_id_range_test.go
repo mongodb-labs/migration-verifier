@@ -240,10 +240,10 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_MixedIDTypes() {
 	oidTasks := suite.findTasks(verifier, ns, tasks.PartitionObjectIDs)
 	suite.Require().Len(oidTasks, 1, "ObjectID tasks")
 	assertBounds(oidTasks[0], minOID, bsontools.ToRawValue(greatestOID))
-	suite.Assert().Equal(option.Some(collTask.PrimaryKey), oidTasks[0].ParentTaskID, "root ObjectID task’s parent")
 
 	for _, task := range append(rangeTasks, oidTasks...) {
 		suite.Assert().Equal(tasks.Added, task.Status, "task %v status", task.PrimaryKey)
+		suite.Assert().Equal(option.Some(collTask.PrimaryKey), task.ParentTaskID, "task %v parent", task.PrimaryKey)
 	}
 
 	docTasksFilter := bson.D{
