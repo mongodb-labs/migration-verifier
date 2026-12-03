@@ -272,6 +272,11 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 			return option.None[objectIDSplit](), errors.Wrapf(err, "reading %#q’s sampling cursor", srcNs)
 		}
 
+		// Don’t create 1-document partitions.
+		if boundary == cur {
+			continue
+		}
+
 		if err := insertPartition(boundary); err != nil {
 			return option.None[objectIDSplit](), err
 		}

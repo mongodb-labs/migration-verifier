@@ -258,16 +258,23 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_MixedIDTypes() {
 
 	suite.processIDPartitioningTasks(verifier, ns)
 
+	var partitionTaskIDs []bson.ObjectID
+
 	for _, taskType := range mslices.Of(tasks.PartitionIDRange, tasks.PartitionObjectIDs) {
 		for _, task := range suite.findTasks(verifier, ns, taskType) {
 			suite.Assert().Equal(tasks.Completed, task.Status, "%#q task %v status", taskType, task.PrimaryKey)
+			partitionTaskIDs = append(partitionTaskIDs, task.PrimaryKey)
 		}
 	}
 
 	allPartitions := suite.findTasksByFilter(verifier, docTasksFilter)
 
 	for _, partition := range allPartitions {
-		suite.Assert().True(partition.ParentTaskID.IsSome(), "partition %v should have a parent", partition.PrimaryKey)
+		parentTaskID, has := partition.ParentTaskID.Get()
+
+		if suite.Assert().True(has, "partition %v should have a parent", partition.PrimaryKey) {
+			suite.Assert().Contains(partitionTaskIDs, parentTaskID, "partition %v's parent should be a partition task", partition.PrimaryKey)
+		}
 	}
 
 	suite.assertTiling(allPartitions, minKey, maxKey)

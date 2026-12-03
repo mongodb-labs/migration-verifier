@@ -26,7 +26,7 @@ var (
 )
 
 // createIDPartitioningTasks creates the tasks that partition the given
-// collection task’s namespace by _id. It returns the number of tasks.
+// collection task’s namespace by _id.
 //
 // The tasks are:
 //   - partitionIDRange for MinKey to the lowest possible ObjectID
