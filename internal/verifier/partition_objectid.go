@@ -170,12 +170,12 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 		return option.None[objectIDSplit](), errors.Wrapf(err, "reading task %v’s upper bound", task.PrimaryKey)
 	}
 
-	resumeFromOpt, err := verifier.findLatestPartitionUpperBound(ctx, task.PrimaryKey)
+	latestUpper, err := verifier.findLatestPartitionUpperBound(ctx, task.PrimaryKey)
 	if err != nil {
 		return option.None[objectIDSplit](), err
 	}
 
-	if resumeFrom, has := resumeFromOpt.Get(); has {
+	if resumeFrom, has := latestUpper.Get(); has {
 		cur, err = rawToObjectID(resumeFrom)
 		if err != nil {
 			return option.None[objectIDSplit](), errors.Wrapf(err, "reading task %v’s resume point", task.PrimaryKey)
