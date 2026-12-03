@@ -51,12 +51,16 @@ const (
 	// available. See PriorityTypes for details.
 	// --------------------------------------------------
 
+	// A partitionIDRange task samples a range of _id values and inserts
+	// verify-documents tasks for that range.
+	PartitionIDRange Type = "partitionIDRange"
+
 	// A processRecheckQueue task converts enqueued rechecks into new
 	// document-recheck tasks.
 	ProcessRecheckQueue Type = "processRecheckQueue"
 
-	// A verifyCollection task verifies collection metadata
-	// and, in generation 0, inserts verify-documents tasks for _id ranges.
+	// A verifyCollection task verifies collection metadata. In generation 0
+	// it also inserts verifyDocuments and partitionIDRange tasks.
 	VerifyCollection Type = "verifyCollection"
 
 	// The “workhorse” task type: verify a partition of documents.
@@ -125,6 +129,11 @@ type Task struct {
 
 	// DstTimestamp is like SrcChangeOpTime but for the destination.
 	DstTimestamp option.Option[bson.Timestamp]
+
+	// ParentTaskID is the ID of the task that created this task, if any:
+	//   - the verifyCollection task that created this partitionIDRange task, or
+	//   - the partitionIDRange task that created this verify-documents task.
+	ParentTaskID option.Option[bson.ObjectID] `bson:"parent_task_id,omitempty"`
 }
 
 func (t *Task) AugmentLogWithDetails(evt *zerolog.Event) {

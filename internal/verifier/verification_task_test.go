@@ -1,10 +1,12 @@
 package verifier
 
 import (
+	"slices"
 	"time"
 
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
 	"github.com/10gen/migration-verifier/mbson"
+	"github.com/10gen/migration-verifier/mslices"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -316,4 +318,59 @@ func (suite *IntegrationTestSuite) TestTaskPickupOrder() {
 	taskOpt, err := verifier.FindNextVerifyTaskAndUpdate(ctx)
 	suite.Require().NoError(err)
 	suite.Assert().True(taskOpt.IsNone(), "should not claim the primary task")
+}
+
+// TestTaskPickupOrder_PartitionIDRangeLast verifies that workers claim
+// partitionIDRange tasks only after every other non-primary task type.
+// Partitioning should not take workers away from document comparison;
+// it gets workers once they would otherwise be idle.
+func (suite *IntegrationTestSuite) TestTaskPickupOrder_PartitionIDRangeLast() {
+	ctx := suite.Context()
+
+	// partitionIDRange tasks exist only in generation 0.
+	verifier := suite.BuildVerifier()
+	suite.Require().Zero(verifier.generation)
+
+	tasksColl := verifier.verificationTaskCollection()
+
+	// Insert partitionIDRange first. It also sorts before every other type,
+	// so neither insertion order nor a type sort would claim it last.
+	for _, taskType := range mslices.Of(
+		tasks.PartitionIDRange,
+		tasks.Primary,
+		tasks.VerifyDocuments,
+		tasks.VerifyCollection,
+		tasks.ProcessRecheckQueue,
+	) {
+		_, err := tasksColl.InsertOne(ctx, tasks.Task{
+			PrimaryKey: bson.NewObjectID(),
+			Generation: 0,
+			Status:     tasks.Added,
+			Type:       taskType,
+			QueryFilter: tasks.QueryFilter{
+				Namespace: "db.coll",
+				To:        "db.coll",
+			},
+		})
+		suite.Require().NoError(err)
+	}
+
+	var claimed []tasks.Type
+	for {
+		taskOpt, err := verifier.FindNextVerifyTaskAndUpdate(ctx)
+		suite.Require().NoError(err)
+
+		task, has := taskOpt.Get()
+		if !has {
+			break
+		}
+
+		claimed = append(claimed, task.Type)
+	}
+
+	suite.Assert().Equal(
+		append(slices.Clone(tasks.PriorityTypes), tasks.PartitionIDRange),
+		claimed,
+		"partitionIDRange should be claimed after all other non-primary types",
+	)
 }

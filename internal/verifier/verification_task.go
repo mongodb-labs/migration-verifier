@@ -21,6 +21,7 @@ import (
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/pkg/errors"
+	"github.com/samber/lo"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -163,6 +164,22 @@ func (verifier *Verifier) InsertPartitionVerificationTask(
 	shardKeys []string,
 	dstNamespace string,
 ) (*tasks.Task, error) {
+	return verifier.insertPartitionVerificationTask(
+		ctx,
+		partition,
+		shardKeys,
+		dstNamespace,
+		option.None[bson.ObjectID](),
+	)
+}
+
+func (verifier *Verifier) insertPartitionVerificationTask(
+	ctx context.Context,
+	partition *partitions.Partition,
+	shardKeys []string,
+	dstNamespace string,
+	parentTaskID option.Option[bson.ObjectID],
+) (*tasks.Task, error) {
 	srcNamespace := strings.Join([]string{partition.Ns.DB, partition.Ns.Coll}, ".")
 
 	task := tasks.Task{
@@ -176,6 +193,7 @@ func (verifier *Verifier) InsertPartitionVerificationTask(
 			Namespace: srcNamespace,
 			To:        dstNamespace,
 		},
+		ParentTaskID: parentTaskID,
 	}
 
 	err := retry.New().WithCallback(
@@ -191,6 +209,69 @@ func (verifier *Verifier) InsertPartitionVerificationTask(
 	).Run(ctx, verifier.logger)
 
 	return &task, err
+}
+
+// ensurePartitionIDRangeTask creates (or reuses) a generation-0 task to
+// partition the given namespace’s _id range. The range is stored in the task’s
+// partition. parentTaskID is the collection task that creates this task.
+//
+// If a task with the same parent & lower bound already exists, this does
+// nothing. That makes it safe to call this more than once for the same range
+// (e.g., if a collection task is retried).
+func (verifier *Verifier) ensurePartitionIDRangeTask(
+	ctx context.Context,
+	idRange *partitions.Partition,
+	shardKeys []string,
+	dstNamespace string,
+	parentTaskID bson.ObjectID,
+) error {
+	lo.Assertf(
+		verifier.generation == 0,
+		"%#q tasks are only for generation 0, not %d",
+		tasks.PartitionIDRange,
+		verifier.generation,
+	)
+
+	srcNamespace := idRange.Ns.String()
+
+	task := tasks.Task{
+		PrimaryKey: bson.NewObjectID(),
+		Generation: verifier.generation,
+		Status:     tasks.Added,
+		Type:       tasks.PartitionIDRange,
+		QueryFilter: tasks.QueryFilter{
+			Partition: idRange,
+			ShardKeys: shardKeys,
+			Namespace: srcNamespace,
+			To:        dstNamespace,
+		},
+		ParentTaskID: option.Some(parentTaskID),
+	}
+
+	return retry.New().WithCallback(
+		func(ctx context.Context, _ *retry.FuncInfo) error {
+			_, err := verifier.verificationTaskCollection().UpdateOne(
+				ctx,
+				// NB: The parent_task_id index serves this query.
+				bson.D{
+					{"parent_task_id", parentTaskID},
+					{"type", task.Type},
+					{"query_filter.partition._id.lowerBound", idRange.Key.Lower},
+				},
+				bson.D{
+					{"$setOnInsert", task},
+				},
+				options.UpdateOne().SetUpsert(true),
+			)
+
+			return err
+		},
+		"persisting %#q task for %#q (%v to %v)",
+		task.Type,
+		srcNamespace,
+		idRange.Key.Lower,
+		idRange.Upper,
+	).Run(ctx, verifier.logger)
 }
 
 func (verifier *Verifier) createDocumentRecheckTask(
