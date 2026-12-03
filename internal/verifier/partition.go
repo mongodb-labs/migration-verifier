@@ -31,13 +31,13 @@ var (
 	// partitionIDRange task, which lets multiple workers partition the
 	// collection concurrently.
 	//
-	// The ranges are:
-	//   - MinKey to the lowest possible ObjectID
-	//   - the lowest possible ObjectID to the highest possible ObjectID
-	//   - the highest possible ObjectID to MaxKey
+	// The ranges are (inclusive):
+	//   - MinKey to minObjectID
+	//   - minObjectID to maxObjectID
+	//   - maxObjectID to MaxKey
 	//
-	// Note that, as with any adjacent partitions, adjacent ranges share a
-	// boundary value.
+	// As with adjacent partitions, each range starts where the prior one ends.
+	// This avoids gaps between adjacent ranges.
 	idPartitionRanges = [][2]bson.RawValue{
 		{bsontools.ToRawValue(bson.MinKey{}), minOID},
 		{minOID, maxOID},
@@ -138,9 +138,9 @@ func (verifier *Verifier) ProcessPartitionIDRangeTask(
 	)
 }
 
-// findLatestPartitionUpperBound returns the highest upper bound among
-// the verify-documents tasks that the referent partitionIDRange task created.
-// This lets us resume partitioning from where we last stopped.
+// findLatestPartitionUpperBound returns the highest upper bound among the
+// verify-documents tasks created by the partitionIDRange task with the given
+// task ID. This lets us resume partitioning from where we last stopped.
 func (verifier *Verifier) findLatestPartitionUpperBound(
 	ctx context.Context,
 	parentTaskID bson.ObjectID,
