@@ -188,9 +188,9 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 		}
 
 		verifier.logger.Info().
-			Any("task", task.PrimaryKey).
+			Stringer("task", task.PrimaryKey).
 			Str("namespace", srcNs).
-			Any("resumeFrom", cur).
+			Stringer("resumeFrom", cur).
 			Msg("Resuming partitioning from last-created partition’s upper bound.")
 	}
 
