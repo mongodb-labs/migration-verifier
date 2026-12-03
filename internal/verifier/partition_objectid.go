@@ -383,7 +383,7 @@ func (verifier *Verifier) finishObjectIDSplit(
 			},
 			task.QueryFilter.ShardKeys,
 			task.QueryFilter.DstNamespace(),
-			option.Some(task.PrimaryKey),
+			task.PrimaryKey,
 		)
 		if err != nil {
 			return errors.Wrapf(

@@ -1358,6 +1358,7 @@ func (suite *IntegrationTestSuite) TestGetNamespaceStatistics_Gen0() {
 			},
 			nil,
 			"faux.dstnamespace",
+			bson.NewObjectID(),
 		),
 	)
 

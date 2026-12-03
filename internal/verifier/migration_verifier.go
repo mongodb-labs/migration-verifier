@@ -517,7 +517,8 @@ func (verifier *Verifier) AddMetaIndexes(ctx context.Context) error {
 			},
 
 			// This is here so that _id-partitioning tasks can quickly
-			// find where to resume.
+			// find where to resume, and so that a collection task can
+			// quickly find the _id-partitioning tasks that it created.
 			{
 				Keys: bson.D{
 					{"parent_task_id", 1},

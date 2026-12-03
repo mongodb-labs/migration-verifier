@@ -39,8 +39,8 @@ var (
 //
 // If the source has no ObjectID _ids, G is the lowest possible ObjectID.
 //
-// Note that, as with any adjacent partitions, adjacent ranges share a
-// boundary value.
+// As with adjacent partitions, each range starts where the prior one ends.
+// This avoids gaps between adjacent ranges.
 func (verifier *Verifier) createIDPartitioningTasks(
 	ctx context.Context,
 	task *tasks.Task,
@@ -72,7 +72,7 @@ func (verifier *Verifier) createIDPartitioningTasks(
 		makePartition(minOID, bsontools.ToRawValue(greatestOID.OrZero())),
 		shardKeyFields,
 		dstNs,
-		option.None[bson.ObjectID](),
+		task.PrimaryKey,
 	)
 	if err != nil {
 		return 0, errors.Wrapf(
@@ -99,6 +99,7 @@ func (verifier *Verifier) createIDPartitioningTasks(
 			makePartition(idRange[0], idRange[1]),
 			shardKeyFields,
 			dstNs,
+			task.PrimaryKey,
 		)
 		if err != nil {
 			return 0, errors.Wrapf(

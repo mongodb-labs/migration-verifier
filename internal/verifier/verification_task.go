@@ -213,14 +213,17 @@ func (verifier *Verifier) insertPartitionVerificationTask(
 
 // ensurePartitionIDRangeTask creates (or reuses) a generation-0 task to
 // partition the given namespace’s _id range. The range is stored in the task’s
-// partition. If a task for the same namespace & lower bound already
-// exists, this does nothing. That makes it safe to call this more than
-// once for the same range (e.g., if a collection task is retried).
+// partition. parentTaskID is the collection task that creates this task.
+//
+// If a task with the same parent & lower bound already exists, this does
+// nothing. That makes it safe to call this more than once for the same range
+// (e.g., if a collection task is retried).
 func (verifier *Verifier) ensurePartitionIDRangeTask(
 	ctx context.Context,
 	idRange *partitions.Partition,
 	shardKeys []string,
 	dstNamespace string,
+	parentTaskID bson.ObjectID,
 ) error {
 	lo.Assertf(
 		verifier.generation == 0,
@@ -229,7 +232,7 @@ func (verifier *Verifier) ensurePartitionIDRangeTask(
 		verifier.generation,
 	)
 
-	srcNamespace := strings.Join([]string{idRange.Ns.DB, idRange.Ns.Coll}, ".")
+	srcNamespace := idRange.Ns.String()
 
 	task := tasks.Task{
 		PrimaryKey: bson.NewObjectID(),
@@ -242,16 +245,17 @@ func (verifier *Verifier) ensurePartitionIDRangeTask(
 			Namespace: srcNamespace,
 			To:        dstNamespace,
 		},
+		ParentTaskID: option.Some(parentTaskID),
 	}
 
 	return retry.New().WithCallback(
 		func(ctx context.Context, _ *retry.FuncInfo) error {
 			_, err := verifier.verificationTaskCollection().UpdateOne(
 				ctx,
+				// NB: The parent_task_id index serves this query.
 				bson.D{
-					{"generation", task.Generation},
+					{"parent_task_id", parentTaskID},
 					{"type", task.Type},
-					{"query_filter.namespace", srcNamespace},
 					{"query_filter.partition._id.lowerBound", idRange.Key.Lower},
 				},
 				bson.D{
@@ -274,12 +278,13 @@ func (verifier *Verifier) ensurePartitionIDRangeTask(
 // given namespace’s ObjectID _id range. The range is stored in the task’s
 // partition.
 //
-// parentTaskID is the partitionObjectIDs task whose split creates this
-// task. It is None for a namespace’s root partitionObjectIDs task.
+// parentTaskID is the task that creates this task: for a namespace’s root
+// partitionObjectIDs task, its collection task; otherwise, the
+// partitionObjectIDs task whose split creates this task.
 //
-// If a task with the same namespace, parent, & lower bound already exists,
-// this leaves it unchanged. That makes it safe to call this more than once
-// for the same range (e.g., if a split is interrupted).
+// If a task with the same parent & lower bound already exists, this leaves
+// it unchanged. That makes it safe to call this more than once for the same
+// range (e.g., if a collection task is retried or a split is interrupted).
 //
 // This returns the persisted task, which may predate this call. Note that
 // that task’s upper bound may differ from idRange’s.
@@ -288,7 +293,7 @@ func (verifier *Verifier) ensurePartitionObjectIDsTask(
 	idRange *partitions.Partition,
 	shardKeys []string,
 	dstNamespace string,
-	parentTaskID option.Option[bson.ObjectID],
+	parentTaskID bson.ObjectID,
 ) (tasks.Task, error) {
 	lo.Assertf(
 		verifier.generation == 0,
@@ -310,14 +315,7 @@ func (verifier *Verifier) ensurePartitionObjectIDsTask(
 			Namespace: srcNamespace,
 			To:        dstNamespace,
 		},
-		ParentTaskID: parentTaskID,
-	}
-
-	var parentFilter any
-	if parentID, has := parentTaskID.Get(); has {
-		parentFilter = parentID
-	} else {
-		parentFilter = bson.D{{"$exists", false}}
+		ParentTaskID: option.Some(parentTaskID),
 	}
 
 	var persisted tasks.Task
@@ -326,11 +324,10 @@ func (verifier *Verifier) ensurePartitionObjectIDsTask(
 		func(ctx context.Context, _ *retry.FuncInfo) error {
 			return verifier.verificationTaskCollection().FindOneAndUpdate(
 				ctx,
+				// NB: The parent_task_id index serves this query.
 				bson.D{
-					{"generation", task.Generation},
+					{"parent_task_id", parentTaskID},
 					{"type", task.Type},
-					{"query_filter.namespace", srcNamespace},
-					{"parent_task_id", parentFilter},
 					{"query_filter.partition._id.lowerBound", idRange.Key.Lower},
 				},
 				bson.D{

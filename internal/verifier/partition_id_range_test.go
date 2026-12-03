@@ -240,7 +240,7 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_MixedIDTypes() {
 	oidTasks := suite.findTasks(verifier, ns, tasks.PartitionObjectIDs)
 	suite.Require().Len(oidTasks, 1, "ObjectID tasks")
 	assertBounds(oidTasks[0], minOID, bsontools.ToRawValue(greatestOID))
-	suite.Assert().True(oidTasks[0].ParentTaskID.IsNone(), "root ObjectID task should have no parent")
+	suite.Assert().Equal(option.Some(collTask.PrimaryKey), oidTasks[0].ParentTaskID, "root ObjectID task’s parent")
 
 	for _, task := range append(rangeTasks, oidTasks...) {
 		suite.Assert().Equal(tasks.Added, task.Status, "task %v status", task.PrimaryKey)
@@ -407,6 +407,7 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_Resume() {
 			},
 			nil,
 			ns,
+			bson.NewObjectID(),
 		),
 	)
 
@@ -469,7 +470,7 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_Resume() {
 		},
 		nil,
 		ns,
-		option.None[bson.ObjectID](),
+		bson.NewObjectID(),
 	)
 	suite.Require().NoError(err)
 
@@ -596,7 +597,7 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_Split() {
 		},
 		nil,
 		ns,
-		option.None[bson.ObjectID](),
+		bson.NewObjectID(),
 	)
 	suite.Require().NoError(err)
 
@@ -751,14 +752,12 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_InterruptAndResume() {
 	runner := RunVerifierCheck(ctx, suite.T(), verifier)
 	suite.Require().NoError(runner.AwaitGenerationEnd())
 
-	splitTasks := suite.findTasksByFilter(
+	// Splitting adds partitionObjectIDs tasks to the root one.
+	oidTasks := suite.findTasksByFilter(
 		verifier,
-		bson.D{
-			{"type", tasks.PartitionObjectIDs},
-			{"parent_task_id", bson.D{{"$exists", true}}},
-		},
+		bson.D{{"type", tasks.PartitionObjectIDs}},
 	)
-	suite.Assert().NotEmpty(splitTasks, "ObjectID partitioning should split")
+	suite.Assert().Greater(len(oidTasks), 1, "ObjectID partitioning should split")
 
 	partitionTasks := suite.findTasksByFilter(verifier, docTasksFilter)
 
@@ -799,7 +798,7 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_FinishInterruptedSplit
 		},
 		nil,
 		ns,
-		option.None[bson.ObjectID](),
+		bson.NewObjectID(),
 	)
 	suite.Require().NoError(err)
 
@@ -819,7 +818,7 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_FinishInterruptedSplit
 		},
 		nil,
 		ns,
-		option.Some(root.PrimaryKey),
+		root.PrimaryKey,
 	)
 	suite.Require().NoError(err)
 
@@ -903,6 +902,7 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_Reset() {
 					},
 					nil,
 					fullNs,
+					collTask.PrimaryKey,
 				),
 			)
 		}
@@ -916,7 +916,7 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_Reset() {
 			},
 			nil,
 			fullNs,
-			option.None[bson.ObjectID](),
+			collTask.PrimaryKey,
 		)
 		suite.Require().NoError(err)
 

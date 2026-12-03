@@ -45,6 +45,10 @@ type Namespace struct {
 	Coll string `bson:"coll"`
 }
 
+func (n Namespace) String() string {
+	return n.DB + "." + n.Coll
+}
+
 // Partition represents a range of documents in a namespace, bounded by the _id field.
 //
 // A valid partition must have a non-nil lower bound (in its PartitionKey) and a non-nil upper bound.
