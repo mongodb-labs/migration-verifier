@@ -20,6 +20,7 @@ import (
 	"github.com/10gen/migration-verifier/mbson"
 	"github.com/10gen/migration-verifier/mslices"
 	"github.com/10gen/migration-verifier/mstrings"
+	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog"
@@ -1268,17 +1269,17 @@ func (suite *IntegrationTestSuite) TestCursorKilledResilience() {
 
 	suite.Require().NoError(verifierRunner.Await())
 
-	failedTasks, incompleteTasks, err := FetchFailedAndIncompleteTasks(
+	mismatchCount, incompleteCount, err := CountMismatchAndIncompleteTasks(
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
-		tasks.VerifyDocuments,
+		mapset.NewSet(tasks.VerifyDocuments),
 		verifier.generation,
 	)
 	suite.Require().NoError(err)
 
-	suite.Assert().Zero(incompleteTasks, "no incomplete tasks")
-	suite.Require().Len(failedTasks, 1, "expect one failed task")
+	suite.Assert().Zero(incompleteCount, "no incomplete tasks")
+	suite.Require().EqualValues(1, mismatchCount, "expect one failed task")
 }
 
 func (suite *IntegrationTestSuite) TestManyInsertsBeforeWritesOff() {
@@ -1318,16 +1319,29 @@ func (suite *IntegrationTestSuite) testInsertsBeforeWritesOff(docsCount int) {
 	suite.Require().NoError(verifierRunner.Await())
 
 	generation := verifier.generation
-	failedTasks, incompleteTasks, err := FetchFailedAndIncompleteTasks(
+	_, incompleteCount, err := CountMismatchAndIncompleteTasks(
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
-		tasks.VerifyDocuments,
+		mapset.NewSet(tasks.VerifyDocuments),
 		generation,
 	)
 	suite.Require().NoError(err)
 
-	suite.Require().Empty(incompleteTasks, "all tasks should be finished")
+	suite.Require().Zero(incompleteCount, "all tasks should be finished")
+
+	cursor, err := verifier.verificationTaskCollection().Find(
+		ctx,
+		bson.D{
+			{"generation", generation},
+			{"type", tasks.VerifyDocuments},
+			{"status", bson.D{{"$in", mismatchStatuses.ToSlice()}}},
+		},
+	)
+	suite.Require().NoError(err)
+
+	var failedTasks []tasks.Task
+	suite.Require().NoError(cursor.All(ctx, &failedTasks))
 
 	totalFailed := lo.Reduce(
 		failedTasks,
