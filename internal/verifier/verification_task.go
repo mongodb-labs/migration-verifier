@@ -232,7 +232,7 @@ func (verifier *Verifier) ensurePartitionIDRangeTask(
 		verifier.generation,
 	)
 
-	srcNamespace := strings.Join([]string{idRange.Ns.DB, idRange.Ns.Coll}, ".")
+	srcNamespace := idRange.Ns.String()
 
 	task := tasks.Task{
 		PrimaryKey: bson.NewObjectID(),

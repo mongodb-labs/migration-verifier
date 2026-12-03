@@ -223,12 +223,15 @@ func (verifier *Verifier) createPartitionTasksWithSampleRateRetryable(
 		{{"$project", bson.D{{"_id", 1}}}},
 	}
 
-	resumeFromOpt, err := verifier.findLatestPartitionUpperBound(ctx, task.PrimaryKey)
+	// If this is a retry, we want to resume from the last-created partition’s
+	// upper bound. That way we avoid duplicated work. It also means that if,
+	// for some reason, partitioning *always* fails midway, we still make progress.
+	latestUpper, err := verifier.findLatestPartitionUpperBound(ctx, task.PrimaryKey)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("find latest partition upper bound: %w", err)
 	}
 
-	if resumeFrom, has := resumeFromOpt.Get(); has {
+	if resumeFrom, has := latestUpper.Get(); has {
 		// If the range’s final partition already exists, then there’s
 		// nothing more to do.
 		if resumeFrom.Equal(rangeUpper) {
@@ -236,16 +239,16 @@ func (verifier *Verifier) createPartitionTasksWithSampleRateRetryable(
 		}
 
 		verifier.logger.Info().
-			Any("task", task.PrimaryKey).
+			Stringer("task", task.PrimaryKey).
 			Str("namespace", srcNs).
-			Any("resumeFrom", resumeFrom).
+			Stringer("resumeFrom", resumeFrom).
 			Msg("Resuming partitioning from last-created partition’s upper bound.")
 	}
 
 	// We want to create partitions starting where we left off. So use
 	// the last-created partition’s upper bound, if there is one, as our
 	// new lower bound.
-	lowerBound := resumeFromOpt.OrElse(rangeLower)
+	lowerBound := latestUpper.OrElse(rangeLower)
 
 	predicates, err := partitions.FilterIdBounds(
 		verifier.srcClusterInfo,
