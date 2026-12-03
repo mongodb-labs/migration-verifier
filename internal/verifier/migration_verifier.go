@@ -1736,7 +1736,7 @@ func (verifier *Verifier) partitionCollection(
 
 			verifier.logger.Debug().
 				Int("workerNum", workerNum).
-				Any("task", task.PrimaryKey).
+				Stringer("task", task.PrimaryKey).
 				Str("namespace", srcNs).
 				Msg("Created _id-partitioning tasks.")
 
