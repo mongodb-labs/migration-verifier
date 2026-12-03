@@ -70,6 +70,7 @@ func (verifier *Verifier) createPartitionIDRangeTasks(
 			},
 			shardKeyFields,
 			dstNs,
+			task.PrimaryKey,
 		)
 		if err != nil {
 			return 0, errors.Wrapf(

@@ -130,8 +130,9 @@ type Task struct {
 	// DstTimestamp is like SrcChangeOpTime but for the destination.
 	DstTimestamp option.Option[bson.Timestamp]
 
-	// ParentTaskID is the ID of the partitionIDRange task that created
-	// this (verify-documents) task, if any.
+	// ParentTaskID is the ID of the task that created this task, if any:
+	//   - the verifyCollection task that created this partitionIDRange task, or
+	//   - the partitionIDRange task that created this verify-documents task.
 	ParentTaskID option.Option[bson.ObjectID] `bson:"parent_task_id,omitempty"`
 }
 

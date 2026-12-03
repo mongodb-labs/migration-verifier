@@ -213,14 +213,17 @@ func (verifier *Verifier) insertPartitionVerificationTask(
 
 // ensurePartitionIDRangeTask creates (or reuses) a generation-0 task to
 // partition the given namespace’s _id range. The range is stored in the task’s
-// partition. If a task for the same namespace & lower bound already
-// exists, this does nothing. That makes it safe to call this more than
-// once for the same range (e.g., if a collection task is retried).
+// partition. parentTaskID is the collection task that creates this task.
+//
+// If a task with the same parent & lower bound already exists, this does
+// nothing. That makes it safe to call this more than once for the same range
+// (e.g., if a collection task is retried).
 func (verifier *Verifier) ensurePartitionIDRangeTask(
 	ctx context.Context,
 	idRange *partitions.Partition,
 	shardKeys []string,
 	dstNamespace string,
+	parentTaskID bson.ObjectID,
 ) error {
 	lo.Assertf(
 		verifier.generation == 0,
@@ -242,16 +245,17 @@ func (verifier *Verifier) ensurePartitionIDRangeTask(
 			Namespace: srcNamespace,
 			To:        dstNamespace,
 		},
+		ParentTaskID: option.Some(parentTaskID),
 	}
 
 	return retry.New().WithCallback(
 		func(ctx context.Context, _ *retry.FuncInfo) error {
 			_, err := verifier.verificationTaskCollection().UpdateOne(
 				ctx,
+				// NB: The parent_task_id index serves this query.
 				bson.D{
-					{"generation", task.Generation},
+					{"parent_task_id", parentTaskID},
 					{"type", task.Type},
-					{"query_filter.namespace", srcNamespace},
 					{"query_filter.partition._id.lowerBound", idRange.Key.Lower},
 				},
 				bson.D{

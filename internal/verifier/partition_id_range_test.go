@@ -174,6 +174,7 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_MixedIDTypes() {
 		suite.Assert().Equal(tasks.Added, rangeTask.Status)
 		suite.Assert().Equal(expectedRanges[i][0], rangeTask.QueryFilter.Partition.Key.Lower, "range %d lower", i)
 		suite.Assert().Equal(expectedRanges[i][1], rangeTask.QueryFilter.Partition.Upper, "range %d upper", i)
+		suite.Assert().Equal(option.Some(collTask.PrimaryKey), rangeTask.ParentTaskID, "range %d parent", i)
 	}
 
 	countVerifyDocsTasks := func() int64 {
@@ -270,6 +271,7 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_Resume() {
 			},
 			nil,
 			ns,
+			bson.NewObjectID(),
 		),
 	)
 
@@ -356,6 +358,7 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_Reset() {
 					},
 					nil,
 					fullNs,
+					collTask.PrimaryKey,
 				),
 			)
 		}
