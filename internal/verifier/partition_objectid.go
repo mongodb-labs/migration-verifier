@@ -433,8 +433,7 @@ func (verifier *Verifier) findGreatestObjectID(
 			raw, err := partitions.ForPartitionAggregation(srcColl).FindOne(
 				ctx,
 				bson.D{{"_id", bson.D{
-					{"$gte", minObjectID},
-					{"$lte", maxObjectID},
+					{"$type", "objectId"},
 				}}},
 				options.FindOne().
 					SetSort(bson.D{{"_id", -1}}).

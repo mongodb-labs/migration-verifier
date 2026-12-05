@@ -22,7 +22,7 @@ import (
 var (
 	minKey = bsontools.ToRawValue(bson.MinKey{})
 	maxKey = bsontools.ToRawValue(bson.MaxKey{})
-	minOID = bsontools.ToRawValue(minObjectID)
+	minOID = bsontools.ToRawValue(bson.ObjectID{})
 )
 
 // createIDPartitioningTasks creates the tasks that partition the given
