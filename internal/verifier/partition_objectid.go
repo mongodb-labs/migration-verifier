@@ -7,6 +7,7 @@ import (
 	"github.com/10gen/migration-verifier/internal/retry"
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
 	"github.com/mongodb-labs/migration-tools/bsontools"
+	"github.com/mongodb-labs/migration-tools/mongotools"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/pkg/errors"
 	"github.com/samber/lo"
@@ -291,7 +292,7 @@ func (verifier *Verifier) partitionObjectIDsRetryable(
 
 		// A midpoint equal to cur would leave the rest of the range
 		// unsplit. That only happens if rangeUpper is at most 1 past cur.
-		mid := objectIDMidpoint(cur, rangeUpper)
+		mid := mongotools.ObjectIDMidpoint(cur, rangeUpper)
 		if mid != cur {
 			return option.Some(objectIDSplit{from: cur, mid: mid}), nil
 		}
