@@ -21,7 +21,12 @@ import (
 )
 
 // maxOID is the highest possible ObjectID, as a RawValue.
-var maxOID = bsontools.ToRawValue(maxObjectID)
+var (
+	maxOID = bson.RawValue{
+		Type:  bson.TypeObjectID,
+		Value: bytes.Repeat([]byte{0xff}, len(bson.ObjectID{})),
+	}
+)
 
 // processIDPartitioningTasks processes the given namespace’s pending
 // _id-partitioning tasks until none remain. (Splits of partitionObjectIDs
