@@ -274,6 +274,80 @@ func (verifier *Verifier) ensurePartitionIDRangeTask(
 	).Run(ctx, verifier.logger)
 }
 
+// ensurePartitionObjectIDsTask creates a generation-0 task to partition the
+// given namespace’s ObjectID _id range. The range is stored in the task’s
+// partition.
+//
+// parentTaskID is the task that creates this task: for a namespace’s root
+// partitionObjectIDs task, its collection task; otherwise, the
+// partitionObjectIDs task whose split creates this task.
+//
+// If a task with the same parent & lower bound already exists, this leaves
+// it unchanged. That makes it safe to call this more than once for the same
+// range (e.g., if a collection task is retried or a split is interrupted).
+//
+// This returns the persisted task, which may predate this call. Note that
+// that task’s upper bound may differ from idRange’s.
+func (verifier *Verifier) ensurePartitionObjectIDsTask(
+	ctx context.Context,
+	idRange *partitions.Partition,
+	shardKeys []string,
+	dstNamespace string,
+	parentTaskID bson.ObjectID,
+) (tasks.Task, error) {
+	lo.Assertf(
+		verifier.generation == 0,
+		"%#q tasks are only for generation 0, not %d",
+		tasks.PartitionObjectIDs,
+		verifier.generation,
+	)
+
+	srcNamespace := strings.Join([]string{idRange.Ns.DB, idRange.Ns.Coll}, ".")
+
+	task := tasks.Task{
+		PrimaryKey: bson.NewObjectID(),
+		Generation: verifier.generation,
+		Status:     tasks.Added,
+		Type:       tasks.PartitionObjectIDs,
+		QueryFilter: tasks.QueryFilter{
+			Partition: idRange,
+			ShardKeys: shardKeys,
+			Namespace: srcNamespace,
+			To:        dstNamespace,
+		},
+		ParentTaskID: option.Some(parentTaskID),
+	}
+
+	var persisted tasks.Task
+
+	err := retry.New().WithCallback(
+		func(ctx context.Context, _ *retry.FuncInfo) error {
+			return verifier.verificationTaskCollection().FindOneAndUpdate(
+				ctx,
+				// NB: The parent_task_id index serves this query.
+				bson.D{
+					{"parent_task_id", parentTaskID},
+					{"type", task.Type},
+					{"query_filter.partition._id.lowerBound", idRange.Key.Lower},
+				},
+				bson.D{
+					{"$setOnInsert", task},
+				},
+				options.FindOneAndUpdate().
+					SetUpsert(true).
+					SetReturnDocument(options.After),
+			).Decode(&persisted)
+		},
+		"persisting %#q task for %#q (%v to %v)",
+		task.Type,
+		srcNamespace,
+		idRange.Key.Lower,
+		idRange.Upper,
+	).Run(ctx, verifier.logger)
+
+	return persisted, err
+}
+
 func (verifier *Verifier) createDocumentRecheckTask(
 	ids []bson.RawValue,
 	firstMismatchTime map[int32]bson.DateTime,

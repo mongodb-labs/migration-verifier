@@ -10,7 +10,7 @@ import (
 // Buffer is a race-safe version of bytes.Buffer. It must never be copied.
 //
 // Because this is meant for concurrent use, not all Buffer methods are
-// implemented. In particular, io.Reader is not implemented.
+// implemented.
 //
 // The ideal use for this is in testing, e.g., to capture logs from concurrent
 // goroutines.
@@ -19,6 +19,7 @@ type Buffer struct {
 	builder bytes.Buffer
 }
 
+var _ io.Reader = &Buffer{}
 var _ io.Writer = &Buffer{}
 
 // Bytes is like bytes.Buffer.Bytes, but the returned slice is a clone.
@@ -29,6 +30,16 @@ func (b *Buffer) Bytes() []byte {
 	defer b.mutex.RUnlock()
 
 	return slices.Clone(b.builder.Bytes())
+}
+
+// Read implements io.Reader.
+func (b *Buffer) Read(p []byte) (int, error) {
+	// This needs the write lock because the `builder.Read` call mutates the underlying
+	// `bytes.Buffer`.
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+
+	return b.builder.Read(p)
 }
 
 // Write implements io.Writer.
