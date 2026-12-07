@@ -57,7 +57,6 @@ func perNsStatsPipeline(generation int) mongo.Pipeline {
 				tasks.VerifyDocuments,
 				tasks.VerifyCollection,
 				tasks.PartitionIDRange,
-				tasks.PartitionObjectIDs,
 			)}}},
 			{"generation", generation},
 		}}},

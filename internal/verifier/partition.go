@@ -24,97 +24,95 @@ var (
 	minOID = bsontools.ToRawValue(bson.NilObjectID)
 )
 
-// createIDPartitioningTasks creates the tasks that partition the given
-// collection task’s namespace by _id.
+// createPartitionIDRangeTasks creates the partitionIDRange tasks that
+// partition the given collection task’s namespace. It returns the number of
+// tasks.
 //
-// The tasks are:
-//   - partitionIDRange for MinKey to the lowest possible ObjectID
-//   - partitionObjectIDs for the lowest possible ObjectID to the source’s
-//     greatest existing ObjectID (G)
-//   - partitionIDRange for G to MaxKey
+// The ranges are (inclusive):
+//   - MinKey to the lowest possible ObjectID
+//   - the lowest possible ObjectID to the source’s greatest existing
+//     ObjectID (G)
+//   - G to MaxKey
 //
 // Ending the ObjectID range at G, rather than at the highest possible
-// ObjectID, keeps the ObjectID range’s midpoints within the data.
+// ObjectID, keeps that range within the data.
 //
-// If the source has no ObjectID _ids, G is the lowest possible ObjectID.
+// If the source has no ObjectID _ids (or G is the lowest possible
+// ObjectID), the second range instead ends at MaxKey, and there is no third
+// range. (The third range would otherwise start where the second does, and
+// tasks with the same parent & lower bound are the same task.)
 //
 // As with adjacent partitions, each range starts where the prior one ends.
 // This avoids gaps between adjacent ranges.
-func (verifier *Verifier) createIDPartitioningTasks(
+func (verifier *Verifier) createPartitionIDRangeTasks(
 	ctx context.Context,
 	task *tasks.Task,
 	shardKeyFields []string,
-) error {
+) (int, error) {
 	srcColl := verifier.srcClientCollection(task)
 	dstNs := FullName(verifier.dstClientCollection(task))
 
-	makePartition := func(lower, upper bson.RawValue) *partitions.Partition {
-		return &partitions.Partition{
-			Key: partitions.PartitionKey{
-				Lower: lower,
-			},
-			Ns: &partitions.Namespace{
-				srcColl.Database().Name(),
-				srcColl.Name(),
-			},
-			Upper: upper,
-		}
-	}
-
-	greatestOID, err := partitions.FindGreatestObjectID(ctx, verifier.logger, srcColl)
-	if err != nil {
-		return errors.Wrapf(err, "seeking %#q’s greatest ObjectID _id", FullName(srcColl))
-	}
-
-	rootTask, err := verifier.ensureIDPartitioningTask(
-		ctx,
-		tasks.PartitionObjectIDs,
-		makePartition(minOID, bsontools.ToRawValue(greatestOID.OrZero())),
-		shardKeyFields,
-		dstNs,
-		task.PrimaryKey,
-	)
-	if err != nil {
-		return errors.Wrapf(
-			err,
-			"creating %#q’s root %#q task",
-			FullName(srcColl),
-			tasks.PartitionObjectIDs,
-		)
-	}
-
-	// If this collection task is a retry, the root task may predate this
-	// attempt, and G may have changed since then. The persisted root task’s
-	// upper bound is thus what the next range must start from.
-	oidUpper := rootTask.QueryFilter.Partition.Upper
-
-	idRanges := [][2]bson.RawValue{
-		{minKey, minOID},
-		{oidUpper, maxKey},
-	}
-
-	for _, idRange := range idRanges {
-		_, err := verifier.ensureIDPartitioningTask(
+	ensureTask := func(lower, upper bson.RawValue) (tasks.Task, error) {
+		rangeTask, err := verifier.ensurePartitionIDRangeTask(
 			ctx,
-			tasks.PartitionIDRange,
-			makePartition(idRange[0], idRange[1]),
+			&partitions.Partition{
+				Key: partitions.PartitionKey{
+					Lower: lower,
+				},
+				Ns: &partitions.Namespace{
+					srcColl.Database().Name(),
+					srcColl.Name(),
+				},
+				Upper: upper,
+			},
 			shardKeyFields,
 			dstNs,
 			task.PrimaryKey,
 		)
-		if err != nil {
-			return errors.Wrapf(
-				err,
-				"creating %#q task for %#q (%v to %v)",
-				tasks.PartitionIDRange,
-				FullName(srcColl),
-				idRange[0],
-				idRange[1],
-			)
-		}
+
+		return rangeTask, errors.Wrapf(
+			err,
+			"creating %#q task for %#q (%v to %v)",
+			tasks.PartitionIDRange,
+			FullName(srcColl),
+			lower,
+			upper,
+		)
 	}
 
-	return nil
+	greatestOID, err := partitions.FindGreatestObjectID(ctx, verifier.logger, srcColl)
+	if err != nil {
+		return 0, errors.Wrapf(err, "seeking %#q’s greatest ObjectID _id", FullName(srcColl))
+	}
+
+	oidUpper := maxKey
+	if oid, has := greatestOID.Get(); has && oid != bson.NilObjectID {
+		oidUpper = bsontools.ToRawValue(oid)
+	}
+
+	if _, err := ensureTask(minKey, minOID); err != nil {
+		return 0, err
+	}
+
+	oidTask, err := ensureTask(minOID, oidUpper)
+	if err != nil {
+		return 0, err
+	}
+
+	// If this collection task is a retry, the ObjectID range’s task may
+	// predate this attempt, and G may have changed since then. That task’s
+	// persisted upper bound is thus where the next range must start.
+	oidUpper = oidTask.QueryFilter.Partition.Upper
+
+	if oidUpper.Equal(maxKey) {
+		return 2, nil
+	}
+
+	if _, err := ensureTask(oidUpper, maxKey); err != nil {
+		return 0, err
+	}
+
+	return 3, nil
 }
 
 // ProcessPartitionIDRangeTask processes a partitionIDRange task.
@@ -131,16 +129,6 @@ func (verifier *Verifier) ProcessPartitionIDRangeTask(
 		task.Type,
 	)
 
-	return verifier.processIDPartitioningTask(ctx, workerNum, task)
-}
-
-// processIDPartitioningTask creates all of the given _id-partitioning task’s
-// partitions, then marks the task completed.
-func (verifier *Verifier) processIDPartitioningTask(
-	ctx context.Context,
-	workerNum int,
-	task tasks.Task,
-) error {
 	verifier.logger.Debug().
 		Int("workerNum", workerNum).
 		Any("task", task.PrimaryKey).
@@ -179,7 +167,7 @@ func (verifier *Verifier) processIDPartitioningTask(
 }
 
 // findLatestPartitionUpperBound returns the highest upper bound among the
-// verify-documents tasks created by the partitioning task with the given
+// verify-documents tasks created by the partitionIDRange task with the given
 // task ID. This lets us resume partitioning from where we last stopped.
 func (verifier *Verifier) findLatestPartitionUpperBound(
 	ctx context.Context,
@@ -417,8 +405,8 @@ func (verifier *Verifier) createPartitionTasksWithSampleRateRetryable(
 		return 0, errors.Wrapf(cursor.Err(), "iterating %#q’s sampling cursor", srcNs)
 	}
 
-	// As above, a partition with identical bounds is useless. (This happens,
-	// e.g., for an empty ObjectID range.)
+	// As above, a partition with identical bounds is useless. (This happens
+	// if the last sampled _id is the range’s upper bound.)
 	if !lowerBound.Equal(rangeUpper) {
 		err = createAndInsertPartition(lowerBound, rangeUpper)
 		if err != nil {

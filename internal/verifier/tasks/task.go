@@ -55,17 +55,12 @@ const (
 	// verify-documents tasks for that range.
 	PartitionIDRange Type = "partitionIDRange"
 
-	// A partitionObjectIDs task is like a partitionIDRange task, but its
-	// range comprises only ObjectIDs. These exist only in generation 0.
-	PartitionObjectIDs Type = "partitionObjectIDs"
-
 	// A processRecheckQueue task converts enqueued rechecks into new
 	// document-recheck tasks.
 	ProcessRecheckQueue Type = "processRecheckQueue"
 
 	// A verifyCollection task verifies collection metadata. In generation 0
-	// it also inserts verifyDocuments tasks or partitioning (i.e.,
-	// partitionIDRange & partitionObjectIDs) tasks.
+	// it also inserts verifyDocuments and partitionIDRange tasks.
 	VerifyCollection Type = "verifyCollection"
 
 	// The “workhorse” task type: verify a partition of documents.
@@ -136,10 +131,8 @@ type Task struct {
 	DstTimestamp option.Option[bson.Timestamp]
 
 	// ParentTaskID is the ID of the task that created this task, if any:
-	//   - the verifyCollection task that created this partitionIDRange or
-	//     partitionObjectIDs task, or
-	//   - the partitionIDRange or partitionObjectIDs task that created this
-	//     verify-documents task.
+	//   - the verifyCollection task that created this partitionIDRange task, or
+	//   - the partitionIDRange task that created this verify-documents task.
 	ParentTaskID option.Option[bson.ObjectID] `bson:"parent_task_id,omitempty"`
 }
 

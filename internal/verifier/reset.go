@@ -21,9 +21,9 @@ var defaultTaskUpdate = bson.M{
 // - Otherwise:
 //   - For each in-progress collection-metadata task:
 //     -- if generation==0, delete all doc-verification and
-//     _id-partitioning tasks for that namespace
+//     _id-range-partitioning tasks for that namespace
 //     -- reset the metadata task
-//   - For each in-progress _id-partitioning task:
+//   - For each in-progress _id-range-partitioning task:
 //     -- reset the task (It will resume from its latest partition.)
 //   - For each in-progress process-recheck-queue task:
 //     -- delete all doc-verification tasks for that generation
@@ -47,9 +47,9 @@ func (verifier *Verifier) ResetInProgressTasks(ctx context.Context) error {
 		return errors.Wrap(err, "reset collection tasks")
 	}
 
-	err = verifier.resetIDPartitioningTasksIfNeeded(ctx)
+	err = verifier.resetPartitionIDRangeTasksIfNeeded(ctx)
 	if err != nil {
-		return errors.Wrapf(err, "reset _id-partitioning tasks")
+		return errors.Wrapf(err, "reset %#q tasks", tasks.PartitionIDRange)
 	}
 
 	err = verifier.resetProcessRecheckQueueTasksIfNeeded(ctx)
@@ -200,11 +200,7 @@ func (verifier *Verifier) resetCollectionTasksIfNeeded(ctx context.Context) erro
 
 	for _, task := range incompleteCollTasks {
 		if task.Generation == 0 {
-			taskTypes := mslices.Of(
-				tasks.VerifyDocuments,
-				tasks.PartitionIDRange,
-				tasks.PartitionObjectIDs,
-			)
+			taskTypes := mslices.Of(tasks.VerifyDocuments, tasks.PartitionIDRange)
 
 			_, err := taskColl.DeleteMany(
 				ctx,
@@ -233,21 +229,19 @@ func (verifier *Verifier) resetCollectionTasksIfNeeded(ctx context.Context) erro
 	return nil
 }
 
-func (verifier *Verifier) resetIDPartitioningTasksIfNeeded(ctx context.Context) error {
+func (verifier *Verifier) resetPartitionIDRangeTasksIfNeeded(ctx context.Context) error {
 	taskColl := verifier.verificationTaskCollection()
-
-	taskTypes := mslices.Of(tasks.PartitionIDRange, tasks.PartitionObjectIDs)
 
 	result, err := taskColl.UpdateMany(
 		ctx,
 		bson.M{
-			"type":   bson.M{"$in": taskTypes},
+			"type":   tasks.PartitionIDRange,
 			"status": tasks.Processing,
 		},
 		defaultTaskUpdate,
 	)
 	if err != nil {
-		return errors.Wrapf(err, "failed to reset in-progress %#q tasks", taskTypes)
+		return errors.Wrapf(err, "failed to reset in-progress %#q tasks", tasks.PartitionIDRange)
 	}
 
 	if result.ModifiedCount > 0 {

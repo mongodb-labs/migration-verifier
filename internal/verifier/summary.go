@@ -123,11 +123,7 @@ func (verifier *Verifier) reportDocumentMismatches(ctx context.Context, strBuild
 		ctx,
 		verifier.logger,
 		verifier.verificationTaskCollection(),
-		mapset.NewSet(
-			tasks.VerifyDocuments,
-			tasks.PartitionIDRange,
-			tasks.PartitionObjectIDs,
-		),
+		mapset.NewSet(tasks.VerifyDocuments, tasks.PartitionIDRange),
 		generation,
 	)
 	if err != nil {

@@ -211,37 +211,27 @@ func (verifier *Verifier) insertPartitionVerificationTask(
 	return &task, err
 }
 
-// ensureIDPartitioningTask creates a generation-0 _id-partitioning task (i.e.,
-// partitionIDRange or partitionObjectIDs) for the given namespace’s _id
-// range. The range is stored in the task’s partition. parentTaskID is the
-// collection task that creates this task.
+// ensurePartitionIDRangeTask creates (or reuses) a generation-0 task to
+// partition the given namespace’s _id range. The range is stored in the task’s
+// partition. parentTaskID is the collection task that creates this task.
 //
-// If a task with the same type, parent, & lower bound already exists, this
-// leaves it unchanged. That makes it safe to call this more than once for the
-// same range (e.g., if a collection task is retried).
+// If a task with the same parent & lower bound already exists, this does
+// nothing. That makes it safe to call this more than once for the same range
+// (e.g., if a collection task is retried).
 //
 // This returns the persisted task, which may predate this call. Note that
 // that task’s upper bound may differ from idRange’s.
-func (verifier *Verifier) ensureIDPartitioningTask(
+func (verifier *Verifier) ensurePartitionIDRangeTask(
 	ctx context.Context,
-	taskType tasks.Type,
 	idRange *partitions.Partition,
 	shardKeys []string,
 	dstNamespace string,
 	parentTaskID bson.ObjectID,
 ) (tasks.Task, error) {
 	lo.Assertf(
-		taskType == tasks.PartitionIDRange || taskType == tasks.PartitionObjectIDs,
-		"task type must be %#q or %#q, not %#q",
-		tasks.PartitionIDRange,
-		tasks.PartitionObjectIDs,
-		taskType,
-	)
-
-	lo.Assertf(
 		verifier.generation == 0,
 		"%#q tasks are only for generation 0, not %d",
-		taskType,
+		tasks.PartitionIDRange,
 		verifier.generation,
 	)
 
@@ -251,7 +241,7 @@ func (verifier *Verifier) ensureIDPartitioningTask(
 		PrimaryKey: bson.NewObjectID(),
 		Generation: verifier.generation,
 		Status:     tasks.Added,
-		Type:       taskType,
+		Type:       tasks.PartitionIDRange,
 		QueryFilter: tasks.QueryFilter{
 			Partition: idRange,
 			ShardKeys: shardKeys,

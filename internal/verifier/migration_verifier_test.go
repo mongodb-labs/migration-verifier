@@ -1346,9 +1346,8 @@ func (suite *IntegrationTestSuite) TestGetNamespaceStatistics_Gen0() {
 	// its namespace isn’t complete even if all of its existing partitions
 	// are done. The partitioning task shouldn’t affect partition, document,
 	// or byte counts.
-	_, err = verifier.ensureIDPartitioningTask(
+	_, err = verifier.ensurePartitionIDRangeTask(
 		ctx,
-		tasks.PartitionIDRange,
 		&partitions.Partition{
 			Ns: &partitions.Namespace{DB: "mydb", Coll: "coll2"},
 			Key: partitions.PartitionKey{
