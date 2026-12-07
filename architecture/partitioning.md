@@ -39,6 +39,26 @@ concurrently with the actual document verification: once the first
 partition task is created, Verifier starts comparing its documents
 while other partition tasks are still being created.
 
+### Concurrent partitioning
+
+For very large collections it’s useful to run dozens of worker threads in order
+to accelerate generation 0. Single-threaded partitioning, though, can only
+feed so many workers before the rest sit idle.
+
+To improve this, we divide the partitioning into 3 (inclusive) ranges, each done
+via separate tasks:
+
+1. Everything before ObjectID
+2. ObjectIDs
+3. Everything after ObjectID
+
+Ranges 1 & 3 are partitioned single-threaded. Range 2 is partitioned via
+a recursive-bisect algorithm: the task creates a certain # of partitions then
+splits its remaining range between two newly-created tasks. Each of those tasks
+does likewise. Since ObjectIDs are the type for auto-generated document `_id`
+values, this lets verification of _most_ user collections run as fast as there
+are workers to do the comparison.
+
 ### Querying across types
 
 A standard MongoDB `find` query will not behave as you’d expect if you

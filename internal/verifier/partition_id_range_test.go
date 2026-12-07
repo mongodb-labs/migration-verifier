@@ -29,25 +29,64 @@ var maxOID = bson.RawValue{
 	Value: bytes.Repeat([]byte{0xff}, len(bson.NilObjectID)),
 }
 
-// processPartitionIDRangeTasks processes all of the given namespace’s
-// partitionIDRange tasks and returns them, sorted by lower bound.
+// processPartitionIDRangeTasks processes the given namespace’s pending
+// partitionIDRange tasks until none remain. (Splits create more such tasks.)
+// It returns all of the namespace’s partitionIDRange tasks, sorted by lower
+// bound.
 func (suite *IntegrationTestSuite) processPartitionIDRangeTasks(
 	verifier *Verifier,
 	namespace string,
 ) []tasks.Task {
 	ctx := suite.T().Context()
 
-	rangeTasks := suite.findPartitionIDRangeTasks(verifier, namespace)
-
-	for _, task := range rangeTasks {
-		suite.Require().NoError(
-			verifier.ProcessPartitionIDRangeTask(ctx, 0, task),
-			"must process task %v",
-			task.PrimaryKey,
+	for {
+		pending := suite.findTasksByFilter(
+			verifier,
+			bson.D{
+				{"type", tasks.PartitionIDRange},
+				{"query_filter.namespace", namespace},
+				{"status", tasks.Added},
+			},
 		)
+
+		if len(pending) == 0 {
+			break
+		}
+
+		for _, task := range pending {
+			suite.Require().NoError(
+				verifier.ProcessPartitionIDRangeTask(ctx, 0, task),
+				"must process task %v",
+				task.PrimaryKey,
+			)
+		}
 	}
 
 	return suite.findPartitionIDRangeTasks(verifier, namespace)
+}
+
+// findTasksByFilter returns the tasks that match the given filter, sorted by
+// partition bounds.
+func (suite *IntegrationTestSuite) findTasksByFilter(
+	verifier *Verifier,
+	filter bson.D,
+) []tasks.Task {
+	ctx := suite.T().Context()
+
+	cursor, err := verifier.verificationTaskCollection().Find(
+		ctx,
+		filter,
+		options.Find().SetSort(bson.D{
+			{"query_filter.partition._id.lowerBound", 1},
+			{"query_filter.partition.upperBound", 1},
+		}),
+	)
+	suite.Require().NoError(err)
+
+	var found []tasks.Task
+	suite.Require().NoError(cursor.All(ctx, &found))
+
+	return found
 }
 
 // waitForPartitioningReads waits until partitioning queries, which may read
@@ -502,6 +541,323 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_Resume() {
 		len(children),
 		"reprocessing a finished range should add no partitions",
 	)
+
+	suite.Assert().Len(
+		suite.findPartitionIDRangeTasks(verifier, ns),
+		1,
+		"too few partitions to split",
+	)
+}
+
+func (suite *IntegrationTestSuite) TestPartitionIDRange_SplitObjectIDs() {
+	ctx := suite.T().Context()
+
+	verifier := suite.BuildVerifier()
+	if !verifier.srcHasSampleRate() {
+		suite.T().Skip("Need a source version with $sampleRate.")
+	}
+
+	verifier.SetPartitioningScheme(partitions.SchemeID)
+
+	dbName := suite.DBNameForTest()
+	collName := "coll"
+	ns := dbName + "." + collName
+	coll := suite.srcMongoClient.Database(dbName).Collection(collName)
+
+	ids := lo.RepeatBy(5_000, func(_ int) bson.ObjectID { return bson.NewObjectID() })
+
+	_, err := coll.InsertMany(
+		ctx,
+		lo.Map(
+			ids,
+			func(id bson.ObjectID, _ int) any {
+				return bson.D{{"_id", id}, {"payload", testutil.RandomString(100)}}
+			},
+		),
+	)
+	suite.Require().NoError(err)
+	suite.waitForPartitioningReads(coll, len(ids))
+
+	// This yields roughly 300 partitions. Checking for splits every 5
+	// partitions ensures that tasks split repeatedly.
+	verifier.partitionSizeInBytes = 2_000
+	verifier.objectIDSplitCheckInterval = 5
+
+	// As createPartitionIDRangeTasks does, end the range at the greatest
+	// existing ObjectID. (This doesn’t use partitions.FindGreatestObjectID
+	// because that may read from a lagging secondary.)
+	rangeUpper := bsontools.ToRawValue(
+		lo.MaxBy(
+			ids,
+			func(a, b bson.ObjectID) bool { return bytes.Compare(a[:], b[:]) > 0 },
+		),
+	)
+
+	_, err = verifier.ensurePartitionIDRangeTask(
+		ctx,
+		&partitions.Partition{
+			Key: partitions.PartitionKey{Lower: minOID},
+			Ns: &partitions.Namespace{
+				DB:   dbName,
+				Coll: collName,
+			},
+			Upper: rangeUpper,
+		},
+		nil,
+		ns,
+		bson.NewObjectID(),
+	)
+	suite.Require().NoError(err)
+
+	rangeTasks := suite.processPartitionIDRangeTasks(verifier, ns)
+	suite.Require().Greater(len(rangeTasks), 1, "should split")
+
+	for _, task := range rangeTasks {
+		suite.Assert().Equal(tasks.Completed, task.Status, "task %v status", task.PrimaryKey)
+
+		children := suite.findChildPartitionTasks(verifier, task.PrimaryKey)
+
+		splitChildren := suite.findTasksByFilter(
+			verifier,
+			bson.D{
+				{"type", tasks.PartitionIDRange},
+				{"parent_task_id", task.PrimaryKey},
+			},
+		)
+
+		// A task that split creates partitions up to its split point, and
+		// its child tasks cover the rest.
+		if len(splitChildren) == 0 {
+			suite.assertContiguousPartitions(task, children)
+			continue
+		}
+
+		if suite.Assert().Len(splitChildren, 2, "task %v’s split tasks", task.PrimaryKey) {
+			splitFrom := splitChildren[0].QueryFilter.Partition.Key.Lower
+
+			suite.assertTiling(children, task.QueryFilter.Partition.Key.Lower, splitFrom)
+
+			suite.Assert().Equal(
+				splitChildren[0].QueryFilter.Partition.Upper,
+				splitChildren[1].QueryFilter.Partition.Key.Lower,
+				"task %v’s split tasks should share a boundary",
+				task.PrimaryKey,
+			)
+			suite.Assert().Equal(task.QueryFilter.Partition.Upper, splitChildren[1].QueryFilter.Partition.Upper)
+		}
+	}
+
+	// Together, the tasks’ partitions should tile the entire range.
+	allPartitions := suite.findTasksByFilter(
+		verifier,
+		bson.D{
+			{"type", tasks.VerifyDocuments},
+			{"query_filter.namespace", ns},
+		},
+	)
+
+	suite.assertTiling(allPartitions, minOID, rangeUpper)
+	suite.assertPartitionsCoverDocs(verifier, allPartitions, len(ids))
+}
+
+// TestPartitionIDRange_InterruptAndResume checks that parallel ObjectID
+// partitioning, even across a verifier restart, yields partitions that
+// exactly tile the _id space.
+func (suite *IntegrationTestSuite) TestPartitionIDRange_InterruptAndResume() {
+	ctx := suite.T().Context()
+
+	if !suite.BuildVerifier().srcHasSampleRate() {
+		suite.T().Skip("Need a source version with $sampleRate.")
+	}
+
+	dbName := suite.DBNameForTest()
+	collName := "coll"
+	ns := dbName + "." + collName
+
+	var docs []any
+	payload := testutil.RandomString(200)
+
+	// ObjectIDs spread unevenly over time, so that splits see skewed ranges.
+	base := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 30_000 {
+		ts := base.Add(time.Duration(i*i) * time.Second)
+		docs = append(docs, bson.D{{"_id", bson.NewObjectIDFromTimestamp(ts)}, {"p", payload}})
+	}
+
+	// Non-ObjectID _ids, sorting both before and after ObjectIDs.
+	for i := range 50 {
+		docs = append(
+			docs,
+			bson.D{{"_id", i}, {"p", payload}},
+			bson.D{{"_id", fmt.Sprintf("str%04d", i)}, {"p", payload}},
+			bson.D{{"_id", base.AddDate(0, 0, i)}, {"p", payload}},
+		)
+	}
+
+	for _, client := range mslices.Of(suite.srcMongoClient, suite.dstMongoClient) {
+		_, err := client.Database(dbName).Collection(collName).InsertMany(ctx, docs)
+		suite.Require().NoError(err)
+	}
+
+	suite.waitForPartitioningReads(suite.srcMongoClient.Database(dbName).Collection(collName), len(docs))
+
+	build := func() *Verifier {
+		verifier := suite.BuildVerifier()
+		verifier.SetPartitioningScheme(partitions.SchemeID)
+		suite.Require().NoError(verifier.SetNumWorkers(8))
+		verifier.SetSrcNamespaces(mslices.Of(ns))
+		verifier.SetDstNamespaces(mslices.Of(ns))
+		verifier.SetNamespaceMap()
+
+		// This yields roughly 25 documents per partition, i.e., about
+		// 1,200 partitions.
+		verifier.partitionSizeInBytes = 6_000
+
+		return verifier
+	}
+
+	docTasksFilter := bson.D{
+		{"generation", 0},
+		{"type", tasks.VerifyDocuments},
+	}
+
+	// First run: interrupt partway through partitioning.
+	{
+		verifier := build()
+		runCtx, cancel := contextplus.WithCancelCause(ctx)
+
+		runner := RunVerifierCheck(runCtx, suite.T(), verifier)
+
+		suite.Require().Eventually(
+			func() bool {
+				count, err := verifier.verificationTaskCollection().CountDocuments(ctx, docTasksFilter)
+				suite.Require().NoError(err)
+
+				return count >= 300
+			},
+			time.Minute,
+			10*time.Millisecond,
+			"verifier should create partitions",
+		)
+
+		cancel(fmt.Errorf("interrupting verifier run"))
+		_ = runner.Await()
+	}
+
+	// The second run resumes and finishes generation 0.
+	verifier := build()
+	runner := RunVerifierCheck(ctx, suite.T(), verifier)
+	suite.Require().NoError(runner.AwaitGenerationEnd())
+
+	// Splitting adds partitionIDRange tasks to the collection’s 3.
+	suite.Assert().Greater(
+		len(suite.findPartitionIDRangeTasks(verifier, ns)),
+		3,
+		"ObjectID partitioning should split",
+	)
+
+	partitionTasks := suite.findTasksByFilter(verifier, docTasksFilter)
+
+	suite.assertTiling(partitionTasks, minKey, maxKey)
+
+	for _, task := range partitionTasks {
+		suite.Assert().Equal(
+			tasks.Completed,
+			task.Status,
+			"partition %v to %v",
+			task.QueryFilter.Partition.Key.Lower,
+			task.QueryFilter.Partition.Upper,
+		)
+	}
+}
+
+func (suite *IntegrationTestSuite) TestPartitionIDRange_FinishInterruptedSplit() {
+	ctx := suite.T().Context()
+
+	verifier := suite.BuildVerifier()
+	verifier.SetPartitioningScheme(partitions.SchemeID)
+
+	dbName := suite.DBNameForTest()
+	collName := "coll"
+	ns := dbName + "." + collName
+
+	namespace := &partitions.Namespace{
+		DB:   dbName,
+		Coll: collName,
+	}
+
+	root, err := verifier.ensurePartitionIDRangeTask(
+		ctx,
+		&partitions.Partition{
+			Key:   partitions.PartitionKey{Lower: minOID},
+			Ns:    namespace,
+			Upper: maxOID,
+		},
+		nil,
+		ns,
+		bson.NewObjectID(),
+	)
+	suite.Require().NoError(err)
+
+	split := objectIDSplit{
+		from: bson.NewObjectIDFromTimestamp(time.Unix(1_000, 0)),
+		mid:  bson.NewObjectIDFromTimestamp(time.Unix(2_000, 0)),
+	}
+
+	// Simulate a prior attempt that split but created only one of its two
+	// child tasks.
+	_, err = verifier.ensurePartitionIDRangeTask(
+		ctx,
+		&partitions.Partition{
+			Key:   partitions.PartitionKey{Lower: bsontools.ToRawValue(split.from)},
+			Ns:    namespace,
+			Upper: bsontools.ToRawValue(split.mid),
+		},
+		nil,
+		ns,
+		root.PrimaryKey,
+	)
+	suite.Require().NoError(err)
+
+	childrenFilter := bson.D{
+		{"type", tasks.PartitionIDRange},
+		{"parent_task_id", root.PrimaryKey},
+	}
+
+	// Processing the task twice ensures that finishing a split is
+	// idempotent.
+	for range 2 {
+		updated := suite.findTasksByFilter(verifier, bson.D{{"_id", root.PrimaryKey}})
+		suite.Require().Len(updated, 1)
+
+		suite.Require().NoError(verifier.ProcessPartitionIDRangeTask(ctx, 0, updated[0]))
+
+		children := suite.findTasksByFilter(verifier, childrenFilter)
+		suite.Require().Len(children, 2, "split should create 2 tasks")
+
+		suite.Assert().Equal(
+			mslices.Of(
+				mslices.Of(bsontools.ToRawValue(split.from), bsontools.ToRawValue(split.mid)),
+				mslices.Of(bsontools.ToRawValue(split.mid), maxOID),
+			),
+			lo.Map(
+				children,
+				func(t tasks.Task, _ int) []bson.RawValue {
+					return mslices.Of(t.QueryFilter.Partition.Key.Lower, t.QueryFilter.Partition.Upper)
+				},
+			),
+			"split tasks’ ranges",
+		)
+	}
+
+	updated := suite.findTasksByFilter(verifier, bson.D{{"_id", root.PrimaryKey}})
+	suite.Require().Len(updated, 1)
+	suite.Assert().Equal(tasks.Completed, updated[0].Status)
+
+	suite.Assert().Empty(
+		suite.findChildPartitionTasks(verifier, root.PrimaryKey),
+		"a task that already split shouldn’t partition",
+	)
 }
 
 func (suite *IntegrationTestSuite) TestPartitionIDRange_Reset() {
@@ -620,28 +976,58 @@ func (suite *IntegrationTestSuite) assertContiguousPartitions(
 	rangeTask tasks.Task,
 	children []tasks.Task,
 ) {
-	suite.Require().NotEmpty(children, "range task %v should have partitions", rangeTask.PrimaryKey)
+	suite.assertTiling(
+		children,
+		rangeTask.QueryFilter.Partition.Key.Lower,
+		rangeTask.QueryFilter.Partition.Upper,
+	)
+}
+
+// assertTiling asserts that the given partitions, sorted by bounds, exactly
+// span [lower, upper]: each starts where its predecessor ends.
+func (suite *IntegrationTestSuite) assertTiling(
+	partitionTasks []tasks.Task,
+	lower, upper bson.RawValue,
+) {
+	suite.Require().NotEmpty(partitionTasks, "need partitions")
 
 	suite.Assert().Equal(
-		rangeTask.QueryFilter.Partition.Key.Lower,
-		children[0].QueryFilter.Partition.Key.Lower,
+		lower,
+		partitionTasks[0].QueryFilter.Partition.Key.Lower,
 		"first partition should start at range’s lower bound",
 	)
 
 	suite.Assert().Equal(
-		rangeTask.QueryFilter.Partition.Upper,
-		children[len(children)-1].QueryFilter.Partition.Upper,
+		upper,
+		partitionTasks[len(partitionTasks)-1].QueryFilter.Partition.Upper,
 		"last partition should end at range’s upper bound",
 	)
 
-	for i := 1; i < len(children); i++ {
+	for i := 1; i < len(partitionTasks); i++ {
 		suite.Assert().Equal(
-			children[i-1].QueryFilter.Partition.Upper,
-			children[i].QueryFilter.Partition.Key.Lower,
+			partitionTasks[i-1].QueryFilter.Partition.Upper,
+			partitionTasks[i].QueryFilter.Partition.Key.Lower,
 			"partition %d should start where its predecessor ends",
 			i,
 		)
 	}
+}
+
+// assertPartitionsCoverDocs asserts that the given partitions, together,
+// contain the given number of distinct documents.
+func (suite *IntegrationTestSuite) assertPartitionsCoverDocs(
+	verifier *Verifier,
+	partitionTasks []tasks.Task,
+	docsCount int,
+) {
+	foundIDs := map[string]struct{}{}
+	for _, task := range partitionTasks {
+		for _, id := range suite.findIDsInPartition(verifier, task.QueryFilter.Partition) {
+			foundIDs[string(id.Type)+string(id.Value)] = struct{}{}
+		}
+	}
+
+	suite.Assert().Len(foundIDs, docsCount, "partitions should cover all documents")
 }
 
 func (suite *IntegrationTestSuite) findIDsInPartition(

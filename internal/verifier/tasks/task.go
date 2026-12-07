@@ -52,7 +52,9 @@ const (
 	// --------------------------------------------------
 
 	// A partitionIDRange task samples a range of _id values and inserts
-	// verify-documents tasks for that range.
+	// verify-documents tasks for that range. If its bounds are both
+	// ObjectIDs, it may instead split the rest of its range into two new
+	// partitionIDRange tasks.
 	PartitionIDRange Type = "partitionIDRange"
 
 	// A processRecheckQueue task converts enqueued rechecks into new
@@ -131,7 +133,9 @@ type Task struct {
 	DstTimestamp option.Option[bson.Timestamp]
 
 	// ParentTaskID is the ID of the task that created this task, if any:
-	//   - the verifyCollection task that created this partitionIDRange task, or
+	//   - the verifyCollection task that created this partitionIDRange task,
+	//   - the partitionIDRange task that split its range to create this
+	//     partitionIDRange task, or
 	//   - the partitionIDRange task that created this verify-documents task.
 	ParentTaskID option.Option[bson.ObjectID] `bson:"parent_task_id,omitempty"`
 }
