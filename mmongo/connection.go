@@ -23,7 +23,7 @@ func GetDirectClient(
 	parsed, err := url.ParseRequestURI(baseConnstr)
 	if err != nil {
 		if urlErr, ok := errors.AsType[*url.Error](err); ok {
-			return nil, fmt.Errorf("parsing connection string: %w", urlErr)
+			return nil, fmt.Errorf("parsing connection string: %w", urlErr.Err)
 		}
 
 		return nil, fmt.Errorf("parsing connection string: %w", err)
