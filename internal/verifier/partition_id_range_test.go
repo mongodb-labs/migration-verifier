@@ -23,7 +23,7 @@ import (
 var (
 	maxOID = bson.RawValue{
 		Type:  bson.TypeObjectID,
-		Value: bytes.Repeat([]byte{0xff}, len(bson.ObjectID{})),
+		Value: bytes.Repeat([]byte{0xff}, len(bson.NilObjectID)),
 	}
 )
 
@@ -227,8 +227,8 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_MixedIDTypes() {
 
 	assertBounds := func(task tasks.Task, lower, upper bson.RawValue) {
 		suite.Assert().Equal(
-			[2]bson.RawValue{lower, upper},
-			[2]bson.RawValue{task.QueryFilter.Partition.Key.Lower, task.QueryFilter.Partition.Upper},
+			mslices.Of(lower, upper),
+			mslices.Of(task.QueryFilter.Partition.Key.Lower, task.QueryFilter.Partition.Upper),
 			"%#q task %v’s bounds",
 			task.Type,
 			task.PrimaryKey,

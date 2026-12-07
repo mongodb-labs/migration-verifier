@@ -50,7 +50,7 @@ func (mi MismatchInfo) MarshalBSON() ([]byte, error) {
 var (
 	generationBSONLen   = len(bsoncore.AppendInt32Element(nil, "generation", 0))
 	taskTypeBSONLenBase = len(bsoncore.AppendStringElement(nil, "taskType", ""))
-	taskIDBSONLen       = len(bsoncore.AppendObjectIDElement(nil, "taskID", bson.ObjectID{}))
+	taskIDBSONLen       = len(bsoncore.AppendObjectIDElement(nil, "taskID", bson.NilObjectID))
 	detailBSONLenBase   = len(bsoncore.AppendDocumentElement(nil, "detail", nil))
 )
 
