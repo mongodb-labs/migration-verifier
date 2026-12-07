@@ -347,6 +347,10 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForNaturalPartition(
 	// is redundant comparisons, which is OK. (Hopefully there won’t be too-too
 	// many of those.)
 	readSrcCallback := func(ctx context.Context, state retry.SuccessNotifier) error {
+		// The retryer calls this callback exactly once per attempt, so this
+		// closes each attempt’s client.
+		defer mmongo.DisconnectOrWarn(ctx, verifier.logger, client)
+
 		return compare.ReadNaturalPartitionFromSource(
 			ctx,
 			verifier.logger,
@@ -507,6 +511,7 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForIDPartition(
 		if err != nil {
 			return errors.Wrapf(err, "starting session")
 		}
+		defer sess.EndSession(ctx)
 
 		sctx := mongo.NewSessionContext(ctx, sess)
 
@@ -559,6 +564,7 @@ func (verifier *Verifier) getFetcherChannelsAndCallbacksForIDPartition(
 		if err != nil {
 			return errors.Wrapf(err, "starting session")
 		}
+		defer sess.EndSession(ctx)
 
 		sctx := mongo.NewSessionContext(ctx, sess)
 

@@ -1782,6 +1782,7 @@ func (verifier *Verifier) partitionCollection(
 			partOpt, err := partitions.CreateSingleNaturalOrderPartition(
 				ctx,
 				srcColl,
+				verifier.logger,
 				verifier.srcURI,
 				verifier.readPreference,
 				verifier.srcChangeReader.getReadConcernTimestamp(),
