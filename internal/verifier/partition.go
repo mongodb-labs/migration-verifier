@@ -66,8 +66,9 @@ func (verifier *Verifier) createIDPartitioningTasks(
 		return errors.Wrapf(err, "seeking %#q’s greatest ObjectID _id", FullName(srcColl))
 	}
 
-	rootTask, err := verifier.ensurePartitionObjectIDsTask(
+	rootTask, err := verifier.ensureIDPartitioningTask(
 		ctx,
+		tasks.PartitionObjectIDs,
 		makePartition(minOID, bsontools.ToRawValue(greatestOID.OrZero())),
 		shardKeyFields,
 		dstNs,
@@ -93,8 +94,9 @@ func (verifier *Verifier) createIDPartitioningTasks(
 	}
 
 	for _, idRange := range idRanges {
-		err := verifier.ensurePartitionIDRangeTask(
+		_, err := verifier.ensureIDPartitioningTask(
 			ctx,
+			tasks.PartitionIDRange,
 			makePartition(idRange[0], idRange[1]),
 			shardKeyFields,
 			dstNs,

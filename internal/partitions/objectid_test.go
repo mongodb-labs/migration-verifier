@@ -2,6 +2,7 @@ package partitions
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"strings"
 	"testing"
@@ -27,14 +28,16 @@ func TestFindGreatestObjectID(t *testing.T) {
 
 	client, err := mongo.Connect(options.Client().ApplyURI(connStr))
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.Disconnect(ctx) })
+	// t.Context() is canceled before cleanups run.
+	cleanupCtx := context.WithoutCancel(ctx)
+	t.Cleanup(func() { _ = client.Disconnect(cleanupCtx) })
 
 	db := client.Database(
 		strings.ReplaceAll(t.Name(), "/", "_"),
 		options.Database().SetWriteConcern(writeconcern.Majority()),
 	)
 	require.NoError(t, db.Drop(ctx))
-	t.Cleanup(func() { _ = db.Drop(ctx) })
+	t.Cleanup(func() { _ = db.Drop(cleanupCtx) })
 
 	logger := newLogger()
 

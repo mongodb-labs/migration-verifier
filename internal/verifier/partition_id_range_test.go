@@ -404,26 +404,22 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_Resume() {
 	idRange := [2]bson.RawValue{minKey, minOID}
 	resumeFrom := bsontools.ToRawValue(int32(ids[len(ids)/2]))
 
-	suite.Require().NoError(
-		verifier.ensurePartitionIDRangeTask(
-			ctx,
-			&partitions.Partition{
-				Key: partitions.PartitionKey{Lower: idRange[0]},
-				Ns: &partitions.Namespace{
-					DB:   dbName,
-					Coll: collName,
-				},
-				Upper: idRange[1],
+	rangeTask, err := verifier.ensureIDPartitioningTask(
+		ctx,
+		tasks.PartitionIDRange,
+		&partitions.Partition{
+			Key: partitions.PartitionKey{Lower: idRange[0]},
+			Ns: &partitions.Namespace{
+				DB:   dbName,
+				Coll: collName,
 			},
-			nil,
-			ns,
-			bson.NewObjectID(),
-		),
+			Upper: idRange[1],
+		},
+		nil,
+		ns,
+		bson.NewObjectID(),
 	)
-
-	rangeTasks := suite.findTasks(verifier, ns, tasks.PartitionIDRange)
-	suite.Require().Len(rangeTasks, 1)
-	rangeTask := rangeTasks[0]
+	suite.Require().NoError(err)
 
 	suite.assertPartitioningResumes(
 		verifier,
@@ -468,8 +464,9 @@ func (suite *IntegrationTestSuite) TestPartitionObjectIDs_Resume() {
 
 	resumeFrom := bsontools.ToRawValue(ids[len(ids)/2])
 
-	rootTask, err := verifier.ensurePartitionObjectIDsTask(
+	rootTask, err := verifier.ensureIDPartitioningTask(
 		ctx,
+		tasks.PartitionObjectIDs,
 		&partitions.Partition{
 			Key: partitions.PartitionKey{Lower: minOID},
 			Ns: &partitions.Namespace{
@@ -574,23 +571,24 @@ func (suite *IntegrationTestSuite) TestIDPartitioning_Reset() {
 		suite.Require().NoError(verifier.UpdateVerificationTask(ctx, collTask))
 
 		for _, idRange := range mslices.Of([2]bson.RawValue{minKey, minOID}, [2]bson.RawValue{maxOID, maxKey}) {
-			suite.Require().NoError(
-				verifier.ensurePartitionIDRangeTask(
-					ctx,
-					&partitions.Partition{
-						Key:   partitions.PartitionKey{Lower: idRange[0]},
-						Ns:    namespace,
-						Upper: idRange[1],
-					},
-					nil,
-					fullNs,
-					collTask.PrimaryKey,
-				),
+			_, err := verifier.ensureIDPartitioningTask(
+				ctx,
+				tasks.PartitionIDRange,
+				&partitions.Partition{
+					Key:   partitions.PartitionKey{Lower: idRange[0]},
+					Ns:    namespace,
+					Upper: idRange[1],
+				},
+				nil,
+				fullNs,
+				collTask.PrimaryKey,
 			)
+			suite.Require().NoError(err)
 		}
 
-		_, err = verifier.ensurePartitionObjectIDsTask(
+		_, err = verifier.ensureIDPartitioningTask(
 			ctx,
+			tasks.PartitionObjectIDs,
 			&partitions.Partition{
 				Key:   partitions.PartitionKey{Lower: minOID},
 				Ns:    namespace,
