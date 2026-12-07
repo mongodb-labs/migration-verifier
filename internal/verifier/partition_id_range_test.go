@@ -578,10 +578,10 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_SplitObjectIDs() {
 	suite.Require().NoError(err)
 	suite.waitForPartitioningReads(coll, len(ids))
 
-	// This yields roughly 300 partitions. Checking for splits every 5
-	// partitions ensures that tasks split repeatedly.
+	// This yields roughly 300 partitions. Splitting after 5 partitions
+	// ensures that tasks split repeatedly.
 	verifier.partitionSizeInBytes = 2_000
-	verifier.objectIDSplitCheckInterval = 5
+	verifier.objectIDSplitThreshold = 5
 
 	// As createPartitionIDRangeTasks does, end the range at the greatest
 	// existing ObjectID. (This doesn’t use partitions.FindGreatestObjectID

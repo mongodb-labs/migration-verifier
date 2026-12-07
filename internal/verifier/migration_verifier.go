@@ -174,9 +174,9 @@ type Verifier struct {
 	// worthwhile for now.
 	partitionSizeInBytes types.ByteCount
 
-	// After this many partitions, an ObjectID range’s partitionIDRange task
-	// considers splitting the rest of its range.
-	objectIDSplitCheckInterval int
+	// objectIDSplitThreshold is the number of partitions after which an
+	// ObjectID range’s partitionIDRange task splits the rest of its range.
+	objectIDSplitThreshold int
 
 	readPreference *readpref.ReadPref
 
@@ -251,7 +251,7 @@ func NewVerifier(settings VerifierSettings, logPath string) *Verifier {
 		partitionSizeInBytes: 400 * 1024 * 1024,
 		failureDisplaySize:   DefaultFailureDisplaySize,
 
-		objectIDSplitCheckInterval: defaultObjectIDSplitCheckInterval,
+		objectIDSplitThreshold: defaultObjectIDSplitThreshold,
 
 		readConcernSetting: readConcern,
 		ddlHandling:        ddlHandling,

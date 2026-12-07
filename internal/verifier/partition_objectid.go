@@ -1,6 +1,7 @@
 package verifier
 
 import (
+	"cmp"
 	"context"
 
 	"github.com/10gen/migration-verifier/internal/partitions"
@@ -19,21 +20,16 @@ import (
 // ObjectID partitioning
 //
 // On a large collection, a single partitioning cursor (rather than the
-// workers) limits how fast generation 0 can proceed: workers sit idle,
-// waiting for partitions.
+// workers) may limit how fast generation 0 can proceed: if there are enough
+// workers, some will sit idle, starved for partitions.
 //
-// Most large collections’ _ids are ObjectIDs. So a collection’s
-// partitionIDRange tasks include one for the ObjectID range, which runs from
-// the lowest possible ObjectID to the source’s greatest existing ObjectID,
-// as of when the collection task creates it. (See
-// createPartitionIDRangeTasks.)
-//
-// A partitionIDRange task whose bounds are both ObjectIDs partitions its
-// range from the bottom up. After every Verifier.objectIDSplitCheckInterval
-// partitions, it splits the rest of its range at the midpoint into two child
-// partitionIDRange tasks and completes. The children do likewise, so the
-// number of partitioning cursors grows as needed. The workers themselves
-// limit how many of those run at once.
+// To alleviate this, the verifier creates a dedicated partitioning mechanism
+// for ObjectID ranges (the default). If a partitionIDRange task’s bounds are
+// both ObjectIDs, then the task may not actually partition its entire range.
+// After it creates objectIDSplitThreshold partitions, it splits
+// the rest of its range at the midpoint into two child partitionIDRange tasks
+// and completes. Those children tasks do likewise. Thus the number of
+// partitioning cursors grows as needed.
 //
 // ObjectIDs compare bytewise, so a range’s midpoint is simple arithmetic.
 // Because the root range ends at an existing ObjectID, every task’s range
@@ -51,10 +47,13 @@ import (
 //     happens on every retry as well as on restart.
 //   - On restart, in-progress partitionIDRange tasks simply return to
 //     “added”; nothing is deleted.
+//
+// NB: This “recursive partitioning” could work for other BSON types, including
+// numbers and strings.
 
-// After this many partitions, an ObjectID range’s task splits the rest of
-// its range.
-const defaultObjectIDSplitCheckInterval = 100
+// defaultObjectIDSplitThreshold is the number of partitions after which an
+// ObjectID range’s task splits the rest of its range.
+const defaultObjectIDSplitThreshold = 100
 
 // objectIDSplit describes how an ObjectID range’s task divides the rest of
 // its range: one child task covers [from, mid], the other [mid, the task’s
@@ -108,10 +107,18 @@ func (verifier *Verifier) processObjectIDRangeTask(
 
 	var splitOpt option.Option[objectIDSplit]
 
-	// Every objectIDSplitCheckInterval partitions, stop partitioning in
-	// order to split the rest of the range.
+	// After objectIDSplitThreshold partitions (in the current attempt),
+	// stop partitioning in order to split the rest of the range.
 	stopToSplit := func(upperBound bson.RawValue, partitionsCount int) (bool, error) {
-		if partitionsCount%verifier.objectIDSplitCheckInterval != 0 {
+		switch cmp.Compare(partitionsCount, verifier.objectIDSplitThreshold) {
+		case -1:
+			// Haven’t reached the split check interval yet.
+			return false, nil
+		case 1:
+			// We’ve exceeded the split check interval.
+			// This happens only if we declined to split (see below) after
+			// the last check. In that case at most one ObjectID remains past
+			// that check’s boundary, so there’s nothing worth splitting.
 			return false, nil
 		}
 
