@@ -1,11 +1,13 @@
 package mmongo
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
 
 	"github.com/10gen/migration-verifier/buildvar"
+	"github.com/10gen/migration-verifier/internal/logger"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
@@ -16,6 +18,9 @@ import (
 //
 // This is useful if, e.g., you need to pin requests to a particular node
 // in a replica set.
+//
+// The caller MUST Disconnect() the returned client (cf. DisconnectOrWarn).
+// Otherwise the client’s monitors & pooled connections persist indefinitely.
 func GetDirectClient(
 	baseConnstr string,
 	hostnameAndPort string,
@@ -49,4 +54,21 @@ func GetDirectClient(
 	}
 
 	return client, err
+}
+
+// DisconnectOrWarn disconnects the given client and logs a warning on
+// failure. This is meant for clients whose closure shouldn’t affect the
+// outcome of the work that used them (e.g., those from GetDirectClient).
+//
+// If ctx is canceled, the driver closes the client’s connections forcibly.
+func DisconnectOrWarn(
+	ctx context.Context,
+	l *logger.Logger,
+	client *mongo.Client,
+) {
+	if err := client.Disconnect(ctx); err != nil {
+		l.Warn().
+			Err(err).
+			Msg("Failed to disconnect MongoDB client.")
+	}
 }
