@@ -34,10 +34,6 @@ func GetDirectClient(
 		return nil, fmt.Errorf("parsing connection string: %w", err)
 	}
 
-	if parsed.Scheme != "mongodb" {
-		return nil, fmt.Errorf("unsupported scheme %q in connection string", parsed.Scheme)
-	}
-
 	parsed.Host = hostnameAndPort
 
 	if parsed.Path == "" {

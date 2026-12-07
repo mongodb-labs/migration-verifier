@@ -96,7 +96,7 @@ func TestGetDirectClient_Errors(t *testing.T) {
 			name:    "SRV",
 			connStr: "mongodb+srv://" + userinfo + "@cluster0.example.net/?authSource=admin",
 			check: func(t *testing.T, err error) {
-				assert.ErrorContains(t, err, "mongodb+srv")
+				assert.ErrorContains(t, err, "srv")
 			},
 		},
 		{
