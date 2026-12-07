@@ -172,9 +172,9 @@ func TestGetDirectClient_ReplicaSetMembers(t *testing.T) {
 				}()
 
 				resp, err := client.Database("admin").
-					RunCommand(ctx, bson.D{{"hello", 1}}).
+					RunCommand(ctx, bson.D{{"isMaster", 1}}).
 					Raw()
-				require.NoError(t, err, "send hello")
+				require.NoError(t, err, "send isMaster")
 
 				me, err := bsontools.RawLookup[string](resp, "me")
 				require.NoError(t, err, "need “me”")
