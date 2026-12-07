@@ -2,6 +2,7 @@ package verifier
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/10gen/migration-verifier/internal/logger"
 	"github.com/10gen/migration-verifier/internal/partitions"
 	"github.com/10gen/migration-verifier/internal/testutil"
+	"github.com/10gen/migration-verifier/internal/util"
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
 	"github.com/10gen/migration-verifier/mslices"
 	"github.com/mongodb-labs/migration-tools/bsontools"
@@ -17,6 +19,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
+	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 )
 
 // maxOID is the highest possible ObjectID.
@@ -48,24 +52,76 @@ func (suite *IntegrationTestSuite) processPartitionIDRangeTasks(
 
 // waitForPartitioningReads waits until partitioning queries, which may read
 // from secondaries, see all of the collection’s documents.
+//
+// Successive partitioning queries may read from different secondaries, so
+// this waits for every member that holds the collection. To do that, it
+// writes to another collection in the same database with a write concern
+// that requires every such member. Replication is in order, so once every
+// member has that write, every member also has the collection’s documents.
+//
+// NB: This assumes that the collection is unsharded.
 func (suite *IntegrationTestSuite) waitForPartitioningReads(
 	coll *mongo.Collection,
 	docsCount int,
 ) {
-	ctx := suite.T().Context()
+	ctx, cancel := context.WithTimeout(suite.T().Context(), time.Minute)
+	defer cancel()
 
-	suite.Require().Eventually(
-		func() bool {
-			count, err := partitions.ForPartitionAggregation(coll).CountDocuments(ctx, bson.D{})
-			suite.Require().NoError(err)
+	membersCount := suite.countMembersHoldingDatabase(coll.Database())
 
-			return count == int64(docsCount)
-		},
-		time.Minute,
-		10*time.Millisecond,
-		"partitioning reads should see all %d documents",
-		docsCount,
+	barrierColl := coll.Database().Collection(
+		"partitioningReadsBarrier",
+		options.Collection().SetWriteConcern(&writeconcern.WriteConcern{W: membersCount}),
 	)
+	_, err := barrierColl.InsertOne(ctx, bson.D{})
+	suite.Require().NoError(err, "all %d members should replicate the write", membersCount)
+
+	count, err := partitions.ForPartitionAggregation(coll).CountDocuments(ctx, bson.D{})
+	suite.Require().NoError(err)
+	suite.Require().EqualValues(docsCount, count, "partitioning reads should see all documents")
+}
+
+// countMembersHoldingDatabase returns the number of data-bearing members in
+// the replica set that holds the given database’s unsharded collections. In
+// a sharded cluster, that’s the database’s primary shard.
+func (suite *IntegrationTestSuite) countMembersHoldingDatabase(db *mongo.Database) int {
+	ctx := suite.T().Context()
+	client := db.Client()
+
+	hello, err := util.GetHelloRaw(ctx, client, option.None[*readpref.ReadPref]())
+	suite.Require().NoError(err)
+
+	if hello.Lookup("msg").IsZero() {
+		var resp struct {
+			Hosts, Passives []string
+		}
+		suite.Require().NoError(bson.Unmarshal(hello, &resp))
+
+		// A standalone has no hosts.
+		return max(1, len(resp.Hosts)+len(resp.Passives))
+	}
+
+	configDB := client.Database("config")
+
+	var dbDoc struct{ Primary string }
+	suite.Require().NoError(
+		configDB.Collection("databases").
+			FindOne(ctx, bson.D{{"_id", db.Name()}}).
+			Decode(&dbDoc),
+	)
+
+	var shardDoc struct{ Host string }
+	suite.Require().NoError(
+		configDB.Collection("shards").
+			FindOne(ctx, bson.D{{"_id", dbDoc.Primary}}).
+			Decode(&shardDoc),
+	)
+
+	// The host string is “setName/host1,host2,…”.
+	_, hosts, found := strings.Cut(shardDoc.Host, "/")
+	suite.Require().True(found, "shard host string (%#q) should name a replica set", shardDoc.Host)
+
+	return len(strings.Split(hosts, ","))
 }
 
 func (suite *IntegrationTestSuite) findPartitionIDRangeTasks(
