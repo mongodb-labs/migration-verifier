@@ -30,9 +30,8 @@ var (
 // tasks.
 //
 // The ranges are (inclusive):
-//   - MinKey to the lowest possible ObjectID
-//   - the lowest possible ObjectID to the source’s greatest existing
-//     ObjectID (G)
+//   - MinKey to nil/zero ObjectID
+//   - Nil/zero ObjectID to the source’s greatest existing ObjectID (G)
 //   - G to MaxKey
 //
 // Ending the ObjectID range at G, rather than at the highest possible
@@ -90,10 +89,22 @@ func (verifier *Verifier) createPartitionIDRangeTasks(
 		uppers = mslices.Of(minOID, bsontools.ToRawValue(oid))
 	}
 
-	// If this collection task is a retry, a prior attempt may have created
-	// different ranges (e.g., if G has changed since then). A range task with
-	// the same lower bound as a prior one is that prior task, so each range
-	// starts at the prior range task’s persisted upper bound.
+	// If this collection task is a retry, a prior attempt may already have
+	// created some of these range tasks, with different bounds. (G may have
+	// changed since then, or the source may have gained or lost all of its
+	// ObjectIDs.) ensurePartitionIDRangeTask leaves such a task unchanged, so
+	// its persisted upper bound may differ from the one we just planned.
+	//
+	// Thus, each range must start at the prior range task’s *persisted* upper
+	// bound, not its planned one. For example, if a prior attempt created
+	// [minOID, G1], and G is now G2:
+	//   - If G2 > G1, starting the next range at G2 would leave (G1, G2]
+	//     unverified.
+	//   - If G2 < G1, it would verify [G2, G1] twice.
+	//
+	// We stop once a range reaches MaxKey, which might happen sooner than
+	// planned (e.g., if a prior attempt saw no ObjectIDs and created a single
+	// range).
 	lower := minKey
 	tasksCount := 0
 
@@ -113,9 +124,8 @@ func (verifier *Verifier) createPartitionIDRangeTasks(
 			return 0, fmt.Errorf("ensure _id partition task between %s and %s: %w", lower, upper, err)
 		}
 
-		persistedUpper := rangeTask.QueryFilter.Partition.Upper
-
-		lower = persistedUpper
+		// NB: This may differ from upper. See above.
+		lower = rangeTask.QueryFilter.Partition.Upper
 		tasksCount++
 	}
 

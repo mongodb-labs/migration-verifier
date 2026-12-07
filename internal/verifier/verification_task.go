@@ -219,8 +219,8 @@ func (verifier *Verifier) insertPartitionVerificationTask(
 // nothing. That makes it safe to call this more than once for the same range
 // (e.g., if a collection task is retried).
 //
-// This returns the persisted task, which may predate this call. Note that
-// that task’s upper bound may differ from idRange’s.
+// This returns the persisted task. The task may already exist, in which the
+// returned task’s upper bound may differ from idRange’s.
 func (verifier *Verifier) ensurePartitionIDRangeTask(
 	ctx context.Context,
 	idRange *partitions.Partition,
