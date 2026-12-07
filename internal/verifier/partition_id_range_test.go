@@ -308,15 +308,23 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_NoObjectIDs() {
 		verifier.partitionCollection(ctx, collTask, 0, collBytes, docsCount),
 	)
 
+	// Retrying the collection task should reuse the existing range, even if
+	// the source has an ObjectID by then.
+	newDoc := bson.D{{"_id", bson.NewObjectID()}, {"payload", "new"}}
+	_, err = coll.InsertOne(ctx, newDoc)
+	suite.Require().NoError(err)
+	docs = append(docs, newDoc)
+	suite.waitForPartitioningReads(coll, len(docs))
+
+	suite.Require().NoError(
+		verifier.partitionCollection(ctx, collTask, 0, collBytes, docsCount),
+	)
+
 	rangeTasks := suite.processPartitionIDRangeTasks(verifier, ns)
 
-	// With no ObjectIDs, the range from the lowest possible ObjectID extends
-	// to MaxKey.
+	// With no ObjectIDs, a single range spans all _ids.
 	suite.Assert().Equal(
-		mslices.Of(
-			mslices.Of(minKey, minOID),
-			mslices.Of(minOID, maxKey),
-		),
+		mslices.Of(mslices.Of(minKey, maxKey)),
 		lo.Map(
 			rangeTasks,
 			func(t tasks.Task, _ int) []bson.RawValue {

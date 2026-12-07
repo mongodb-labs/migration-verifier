@@ -9,6 +9,7 @@ import (
 	"github.com/10gen/migration-verifier/internal/util"
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
 	"github.com/10gen/migration-verifier/mmongo"
+	"github.com/10gen/migration-verifier/mslices"
 	"github.com/mongodb-labs/migration-tools/bsontools"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/pkg/errors"
@@ -38,9 +39,7 @@ var (
 // ObjectID, keeps that range within the data.
 //
 // If the source has no ObjectID _ids (or G is the lowest possible
-// ObjectID), the second range instead ends at MaxKey, and there is no third
-// range. (The third range would otherwise start where the second does, and
-// tasks with the same parent & lower bound are the same task.)
+// ObjectID), a single range spans MinKey to MaxKey.
 //
 // As with adjacent partitions, each range starts where the prior one ends.
 // This avoids gaps between adjacent ranges.
@@ -85,34 +84,42 @@ func (verifier *Verifier) createPartitionIDRangeTasks(
 		return 0, errors.Wrapf(err, "seeking %#q’s greatest ObjectID _id", FullName(srcColl))
 	}
 
-	oidUpper := maxKey
+	// The upper bounds of all ranges but the last, which ends at MaxKey.
+	var uppers []bson.RawValue
 	if oid, has := greatestOID.Get(); has && oid != bson.NilObjectID {
-		oidUpper = bsontools.ToRawValue(oid)
+		uppers = mslices.Of(minOID, bsontools.ToRawValue(oid))
 	}
 
-	if _, err := ensureTask(minKey, minOID); err != nil {
-		return 0, err
+	// If this collection task is a retry, a prior attempt may have created
+	// different ranges (e.g., if G has changed since then). A range task with
+	// the same lower bound as a prior one is that prior task, so each range
+	// starts at the prior range task’s persisted upper bound.
+	lower := minKey
+	tasksCount := 0
+
+	for !lower.Equal(maxKey) {
+		upper := lo.NthOr(uppers, tasksCount, maxKey)
+
+		// An empty range would make this loop spin forever.
+		lo.Assertf(
+			!lower.Equal(upper),
+			"%#q task’s bounds (both %v) must not match",
+			tasks.PartitionIDRange,
+			lower,
+		)
+
+		rangeTask, err := ensureTask(lower, upper)
+		if err != nil {
+			return 0, fmt.Errorf("ensure _id partition task between %s and %s: %w", lower, upper, err)
+		}
+
+		persistedUpper := rangeTask.QueryFilter.Partition.Upper
+
+		lower = persistedUpper
+		tasksCount++
 	}
 
-	oidTask, err := ensureTask(minOID, oidUpper)
-	if err != nil {
-		return 0, err
-	}
-
-	// If this collection task is a retry, the ObjectID range’s task may
-	// predate this attempt, and G may have changed since then. That task’s
-	// persisted upper bound is thus where the next range must start.
-	oidUpper = oidTask.QueryFilter.Partition.Upper
-
-	if oidUpper.Equal(maxKey) {
-		return 2, nil
-	}
-
-	if _, err := ensureTask(oidUpper, maxKey); err != nil {
-		return 0, err
-	}
-
-	return 3, nil
+	return tasksCount, nil
 }
 
 // ProcessPartitionIDRangeTask processes a partitionIDRange task.
