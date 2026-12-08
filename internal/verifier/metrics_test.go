@@ -79,9 +79,10 @@ func TestVerifierMetrics_Exported(t *testing.T) {
 	m.recordComparatorReadWait(ctx, dst, 4*time.Second)
 	m.recordMismatchPersistDuration(ctx, 5*time.Millisecond)
 	m.recordTaskUpdateDuration(ctx, 3*time.Millisecond)
-	workers := NewWorkerTracker(3)
-	workers.Set(0, tasks.Task{PrimaryKey: bson.NewObjectID()})
-	workers.Set(2, tasks.Task{PrimaryKey: bson.NewObjectID()})
+	workers := NewWorkerTracker(4)
+	workers.Set(0, tasks.Task{PrimaryKey: bson.NewObjectID(), Type: tasks.VerifyDocuments})
+	workers.Set(1, tasks.Task{PrimaryKey: bson.NewObjectID(), Type: tasks.VerifyCollection})
+	workers.Set(3, tasks.Task{PrimaryKey: bson.NewObjectID(), Type: tasks.VerifyDocuments})
 	require.NoError(t, m.observeWorkers(workers))
 
 	m.recordChangeRead(ctx, dst, compare.BatchReadStats{Duration: time.Second, Docs: 2, Bytes: 200})
@@ -204,9 +205,13 @@ func TestVerifierMetrics_Exported(t *testing.T) {
 
 	assert.Equal(
 		t,
-		2.0,
-		sampleValue(families["migration_verifier_active_workers"], map[string]string{}),
-		"only workers with a task are active",
+		map[string]float64{
+			string(tasks.VerifyCollection):    1,
+			string(tasks.VerifyDocuments):     2,
+			string(tasks.ProcessRecheckQueue): 0,
+		},
+		valuesByLabel(families["migration_verifier_active_workers"], "task_type"),
+		"only workers with a task are active, and every worker task type is reported",
 	)
 
 	assert.Equal(

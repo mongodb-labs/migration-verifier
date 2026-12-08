@@ -75,18 +75,19 @@ func (wt *WorkerTracker) Unset(workerNum int) {
 	})
 }
 
-// CountActive returns the number of workers that are processing a task.
-func (wt *WorkerTracker) CountActive() int {
-	var count int
+// CountActiveByType returns, for each task type, the number of workers that
+// are processing a task of that type. Types with no active workers are absent.
+func (wt *WorkerTracker) CountActiveByType() map[tasks.Type]int {
+	counts := map[tasks.Type]int{}
 	wt.guard.Load(func(m WorkerStatusMap) {
 		for _, status := range m {
 			if status.TaskID != nil {
-				count++
+				counts[status.TaskType]++
 			}
 		}
 	})
 
-	return count
+	return counts
 }
 
 // Load duplicates and returns the WorkerTracker’s internal
