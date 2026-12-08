@@ -1,11 +1,13 @@
 package mmongo
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"net/url"
 
 	"github.com/10gen/migration-verifier/buildvar"
-	"github.com/mongodb-labs/migration-tools/mongotools"
-	"github.com/pkg/errors"
+	"github.com/10gen/migration-verifier/internal/logger"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
@@ -16,41 +18,53 @@ import (
 //
 // This is useful if, e.g., you need to pin requests to a particular node
 // in a replica set.
+//
+// The caller MUST Disconnect() the returned client (cf. DisconnectOrWarn).
+// Otherwise the client’s monitors & pooled connections persist indefinitely.
 func GetDirectClient(
 	baseConnstr string,
 	hostnameAndPort string,
 ) (*mongo.Client, error) {
-	connstr, err := setDirectHostInConnectionString(
-		baseConnstr,
-		hostnameAndPort,
-	)
+	parsed, err := url.ParseRequestURI(baseConnstr)
 	if err != nil {
-		return nil, errors.Wrapf(err, "setting source connstr to connect directly to %#q", hostnameAndPort)
+		if urlErr, ok := errors.AsType[*url.Error](err); ok {
+			return nil, fmt.Errorf("parsing connection string: %w", urlErr.Err)
+		}
+
+		return nil, fmt.Errorf("parsing connection string: %w", err)
+	}
+
+	parsed.Host = hostnameAndPort
+
+	if parsed.Path == "" {
+		parsed.Path = "/"
 	}
 
 	client, err := mongo.Connect(options.Client().
-		ApplyURI(connstr).
+		ApplyURI(parsed.String()).
+		SetDirect(true).
 		SetAppName(buildvar.GetClientAppName()),
 	)
 	if err != nil {
-		return nil, errors.Wrapf(err, "connecting directly to source %#q", hostnameAndPort)
+		return nil, fmt.Errorf("connecting directly to source %#q: %w", hostnameAndPort, err)
 	}
 
 	return client, err
 }
 
-func setDirectHostInConnectionString(connstr, hostname string) (string, error) {
-	parsedURI, err := url.ParseRequestURI(connstr)
-	if err != nil {
-		return "", errors.Wrapf(err, "parsing connection string")
+// DisconnectOrWarn disconnects the given client and logs a warning on
+// failure. This is meant for clients whose closure shouldn’t affect the
+// outcome of the work that used them (e.g., those from GetDirectClient).
+//
+// If ctx is canceled, the driver closes the client’s connections forcibly.
+func DisconnectOrWarn(
+	ctx context.Context,
+	l *logger.Logger,
+	client *mongo.Client,
+) {
+	if err := client.Disconnect(ctx); err != nil {
+		l.Warn().
+			Err(err).
+			Msg("Failed to disconnect MongoDB client.")
 	}
-
-	parsedURI.Host = hostname
-
-	_, connstr, err = mongotools.MaybeAddDirectConnection(parsedURI.String())
-	if err != nil {
-		return "", errors.Wrapf(err, "tweaking connection string to %#q to ensure direct connection", parsedURI.Host)
-	}
-
-	return connstr, nil
 }

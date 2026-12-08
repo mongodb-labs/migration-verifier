@@ -8,8 +8,11 @@ on:
   workflow_dispatch:
 
 env:
-    replsetSrcConnStr: mongodb://localhost:27020,localhost:27021,localhost:27022
-    replsetDstConnStr: mongodb://localhost:27030,localhost:27031,localhost:27032
+    # Real-world connection strings usually include replicaSet, so the tests’
+    # should, too. Each cluster’s replica set has a distinct name so that
+    # mixing up clusters fails rather than passing by accident.
+    replsetSrcConnStr: mongodb://localhost:27020,localhost:27021,localhost:27022/?replicaSet=rs-mvtest-src
+    replsetDstConnStr: mongodb://localhost:27030,localhost:27031,localhost:27032/?replicaSet=rs-mvtest-dst
     shardedSrcConnStr: mongodb://localhost:27020
     shardedDstConnStr: mongodb://localhost:27030
 
@@ -183,13 +186,19 @@ jobs:
 
       - name: Build migration-verifier & start clusters
         run: |-
-            metaArgs="$(perl -e'print rand > 0.5 ? q<--replicaset --nodes 1> : q<--single>')"
+            metaArgs="$(perl -e'print rand > 0.5 ? q<--replicaset --nodes 1 --name rs-mvtest-meta> : q<--single>')"
             echo "Metadata mlaunch args: $metaArgs"
+
+            if [[ "$metaArgs" == *--replicaset* ]]; then
+                echo "MVTEST_META=mongodb://localhost:27040/?replicaSet=rs-mvtest-meta" >> "$GITHUB_ENV"
+            else
+                echo "MVTEST_META=mongodb://localhost:27040" >> "$GITHUB_ENV"
+            fi
 
             {
                 echo ./build.sh
-                echo mlaunch init --binarypath $(cat .srcpath) --port 27020 --dir src --replicaset ${{ (matrix.topology == 'sharded') && '--sharded 2' || '' }}
-                echo mlaunch init --binarypath $(cat .dstpath) --port 27030 --dir dst --replicaset ${{ (matrix.topology == 'sharded' || matrix.topology == 'replset-to-sharded') && '--sharded 2' || '' }}
+                echo mlaunch init --binarypath $(cat .srcpath) --port 27020 --dir src --replicaset --name rs-mvtest-src ${{ (matrix.topology == 'sharded') && '--sharded 2' || '' }}
+                echo mlaunch init --binarypath $(cat .dstpath) --port 27030 --dir dst --replicaset --name rs-mvtest-dst ${{ (matrix.topology == 'sharded' || matrix.topology == 'replset-to-sharded') && '--sharded 2' || '' }}
                 echo mlaunch init --binarypath $(cat .metapath) --port 27040 --dir meta $metaArgs
             } | parallel
 
@@ -209,5 +218,3 @@ jobs:
 
           MVTEST_SRC: ${{ (matrix.topology == 'sharded') && env.shardedSrcConnStr || env.replsetSrcConnStr }}
           MVTEST_DST: ${{ (matrix.topology == 'sharded' || matrix.topology == 'replset-to-sharded') && env.shardedDstConnStr || env.replsetDstConnStr }}
-
-          MVTEST_META: mongodb://localhost:27040
