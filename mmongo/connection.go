@@ -27,8 +27,10 @@ func GetDirectClient(
 ) (*mongo.Client, error) {
 	parsed, err := url.ParseRequestURI(baseConnstr)
 	if err != nil {
+		// The error may contain username/password. We definitely need that NOT
+		// to be in the returned error. The following prevents that.
 		if urlErr, ok := errors.AsType[*url.Error](err); ok {
-			return nil, fmt.Errorf("parsing connection string: %w", urlErr.Err)
+			err = urlErr.Err
 		}
 
 		return nil, fmt.Errorf("parsing connection string: %w", err)
