@@ -105,9 +105,14 @@ func KillTransactions(
 		mongo.Pipeline{
 			{{"$currentOp", bson.D{}}},
 			{{"$match", bson.D{
-				{"transaction.parameters.txnNumber", bson.D{
-					{"$exists", true},
-				}},
+				// NB: We might think to check that t.p.txnNumber exists. We
+				// don’t do that, though, because normal retryable writes also
+				// contain a txnNumber. If we killed all ops with a txnNumber,
+				// then, we’d kill those normal writes.
+				//
+				// The below is what actually distingues “real”
+				// (i.e., multi-document) transactions from normal writes.
+				{"transaction.parameters.autocommit", false},
 			}}},
 		},
 	)
