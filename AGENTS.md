@@ -44,3 +44,6 @@ var _ interfaceName = implementation{}
 ```
 
 Use `mslices.Of()` where useful to avoid cluttering the code with types.
+
+Always use `contextplus` variants of cancel/timeout/deadline. Never use the
+standard library’s functions; lint rejects them.
