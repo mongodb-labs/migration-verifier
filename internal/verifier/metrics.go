@@ -6,6 +6,7 @@ import (
 
 	"github.com/10gen/migration-verifier/internal/verifier/compare"
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
+	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel/attribute"
@@ -420,7 +421,7 @@ func (m *verifierMetrics) observeWorkers(workers workerGaugeSource) error {
 		func(_ context.Context, observer otelmetric.Observer) error {
 			counts := workers.CountActiveByType()
 
-			for _, taskType := range metricWorkerTaskTypes.ToSlice() {
+			for taskType := range mapset.Elements(metricWorkerTaskTypes) {
 				observer.ObserveInt64(
 					m.activeWorkers,
 					int64(counts[taskType]),
