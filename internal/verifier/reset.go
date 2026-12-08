@@ -24,7 +24,8 @@ var defaultTaskUpdate = bson.M{
 //     _id-range-partitioning tasks for that namespace
 //     -- reset the metadata task
 //   - For each in-progress _id-range-partitioning task:
-//     -- reset the task (It will resume from its latest partition.)
+//     -- reset the task (It will resume from its latest partition. A task
+//     that began to split its range will instead finish that split.)
 //   - For each in-progress process-recheck-queue task:
 //     -- delete all doc-verification tasks for that generation
 //     -- reset the task

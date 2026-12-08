@@ -213,11 +213,12 @@ func (verifier *Verifier) insertPartitionVerificationTask(
 
 // ensurePartitionIDRangeTask creates (or reuses) a generation-0 task to
 // partition the given namespace’s _id range. The range is stored in the task’s
-// partition. parentTaskID is the collection task that creates this task.
+// partition. parentTaskID is the task that creates this task: the collection
+// task, or the partitionIDRange task whose split creates this task.
 //
 // If a task with the same parent & lower bound already exists, this does
 // nothing. That makes it safe to call this more than once for the same range
-// (e.g., if a collection task is retried).
+// (e.g., if a collection task is retried or a split is interrupted).
 //
 // This returns the persisted task. The task may already exist, in which the
 // returned task’s upper bound may differ from idRange’s.

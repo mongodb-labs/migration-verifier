@@ -146,6 +146,10 @@ func (verifier *Verifier) ProcessPartitionIDRangeTask(
 		task.Type,
 	)
 
+	if isObjectIDRange(&task) {
+		return verifier.processObjectIDRangeTask(ctx, workerNum, task)
+	}
+
 	verifier.logger.Debug().
 		Int("workerNum", workerNum).
 		Any("task", task.PrimaryKey).
@@ -154,7 +158,7 @@ func (verifier *Verifier) ProcessPartitionIDRangeTask(
 		Stringer("upperBound", task.QueryFilter.Partition.Upper).
 		Msg("Partitioning _id range.")
 
-	partitionsCount, err := verifier.createPartitionTasksWithSampleRate(ctx, &task)
+	partitionsCount, err := verifier.createPartitionTasksWithSampleRate(ctx, &task, nil)
 	if err != nil {
 		return errors.Wrapf(
 			err,
@@ -194,6 +198,10 @@ func (verifier *Verifier) findLatestPartitionUpperBound(
 		ctx,
 		bson.D{
 			{"parent_task_id", parentTaskID},
+
+			// A task that splits its range creates both verify-documents and
+			// partitionIDRange tasks. We specifically need the former.
+			{"type", tasks.VerifyDocuments},
 		},
 		options.FindOne().
 			SetSort(bson.D{
@@ -217,9 +225,18 @@ func (verifier *Verifier) findLatestPartitionUpperBound(
 	return option.Some(task.QueryFilter.Partition.Upper), nil
 }
 
+// stopPartitioningFunc is called after each partition is created, with that
+// partition’s upper bound and the number of partitions that the current
+// attempt has created. If it returns true, partitioning stops there, and the
+// rest of the range gets no partitions.
+type stopPartitioningFunc func(upperBound bson.RawValue, partitionsCount int) (bool, error)
+
+// createPartitionTasksWithSampleRate creates the given partitioning task’s
+// partitions, resuming from the last one that it created. stop is optional.
 func (verifier *Verifier) createPartitionTasksWithSampleRate(
 	ctx context.Context,
 	task *tasks.Task,
+	stop stopPartitioningFunc,
 ) (int, error) {
 	lo.Assertf(
 		verifier.srcHasSampleRate(),
@@ -236,6 +253,7 @@ func (verifier *Verifier) createPartitionTasksWithSampleRate(
 				ctx,
 				fi,
 				task,
+				stop,
 			)
 
 			return err
@@ -253,6 +271,7 @@ func (verifier *Verifier) createPartitionTasksWithSampleRateRetryable(
 	ctx context.Context,
 	fi *retry.FuncInfo,
 	task *tasks.Task,
+	stop stopPartitioningFunc,
 ) (int, error) {
 	srcColl := verifier.srcClientCollection(task)
 	srcNs := FullName(srcColl)
@@ -416,6 +435,17 @@ func (verifier *Verifier) createPartitionTasksWithSampleRateRetryable(
 		}
 
 		lowerBound = upperBound
+
+		if stop != nil {
+			stopNow, err := stop(upperBound, partitionsCount)
+			if err != nil {
+				return 0, err
+			}
+
+			if stopNow {
+				return partitionsCount, nil
+			}
+		}
 	}
 
 	if cursor.Err() != nil {

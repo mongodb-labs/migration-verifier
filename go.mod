@@ -26,8 +26,6 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/urfave/cli v1.22.9
 	github.com/wI2L/jsondiff v0.7.0
-
-	// NB: This is the last driver version that supported 4.0.
 	go.mongodb.org/mongo-driver/v2 v2.10.1
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/metric v1.47.0
