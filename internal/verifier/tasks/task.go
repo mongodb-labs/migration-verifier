@@ -9,6 +9,7 @@ package tasks
 import (
 	"github.com/10gen/migration-verifier/internal/types"
 	"github.com/10gen/migration-verifier/mslices"
+	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/rs/zerolog"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -72,6 +73,26 @@ const (
 	// namespace.
 	Primary Type = "primary"
 )
+
+// AllTypes lists every task type. A test ensures that it includes every Type
+// constant, so code that iterates over it (e.g., the active-workers gauge)
+// covers new task types automatically.
+var AllTypes = mapset.NewSet(
+	PartitionIDRange,
+	ProcessRecheckQueue,
+	VerifyCollection,
+	VerifyDocuments,
+	Primary,
+)
+
+// WorkerTaskTypes returns the task types that workers process, which is every
+// type but Primary.
+func WorkerTaskTypes() mapset.Set[Type] {
+	types := AllTypes.Clone()
+	types.Remove(Primary)
+
+	return types
+}
 
 // PriorityTypes are the task types that workers claim before any others.
 // Workers claim them in this order:
