@@ -6,7 +6,6 @@ import (
 
 	"github.com/10gen/migration-verifier/internal/verifier/compare"
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
-	"github.com/10gen/migration-verifier/mslices"
 	"github.com/mongodb-labs/migration-tools/option"
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel/attribute"
@@ -50,11 +49,7 @@ var metricPhases = []string{Check, Recheck, Idle}
 // metricWorkerTaskTypes are the task types that workers process. The
 // active-workers gauge reports each of these, even when no worker is
 // processing one, so that every type’s series always exists.
-var metricWorkerTaskTypes = mslices.Of(
-	tasks.VerifyCollection,
-	tasks.VerifyDocuments,
-	tasks.ProcessRecheckQueue,
-)
+var metricWorkerTaskTypes = tasks.WorkerTypes()
 
 // Bucket boundaries. Durations are in seconds.
 var (
@@ -425,7 +420,7 @@ func (m *verifierMetrics) observeWorkers(workers workerGaugeSource) error {
 		func(_ context.Context, observer otelmetric.Observer) error {
 			counts := workers.CountActiveByType()
 
-			for _, taskType := range metricWorkerTaskTypes {
+			for _, taskType := range metricWorkerTaskTypes.ToSlice() {
 				observer.ObserveInt64(
 					m.activeWorkers,
 					int64(counts[taskType]),

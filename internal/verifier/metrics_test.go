@@ -209,6 +209,7 @@ func TestVerifierMetrics_Exported(t *testing.T) {
 			string(tasks.VerifyCollection):    1,
 			string(tasks.VerifyDocuments):     2,
 			string(tasks.ProcessRecheckQueue): 0,
+			string(tasks.PartitionIDRange):    0,
 		},
 		valuesByLabel(families["migration_verifier_active_workers"], "task_type"),
 		"only workers with a task are active, and every worker task type is reported",
