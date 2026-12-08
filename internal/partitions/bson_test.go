@@ -213,7 +213,7 @@ func (suite *UnitTestSuite) Test_splitBSONTypesForId() {
 		},
 
 		{
-			value: bson.ObjectID{},
+			value: bson.NilObjectID,
 			before: lo.Flatten(mslices.Of(
 				mslices.Of(
 					bson.TypeMinKey,

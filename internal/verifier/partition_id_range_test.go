@@ -1,13 +1,16 @@
 package verifier
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/10gen/migration-verifier/contextplus"
 	"github.com/10gen/migration-verifier/internal/logger"
 	"github.com/10gen/migration-verifier/internal/partitions"
 	"github.com/10gen/migration-verifier/internal/testutil"
+	"github.com/10gen/migration-verifier/internal/util"
 	"github.com/10gen/migration-verifier/internal/verifier/tasks"
 	"github.com/10gen/migration-verifier/mslices"
 	"github.com/mongodb-labs/migration-tools/bsontools"
@@ -16,7 +19,15 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
+	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 )
+
+// maxOID is the highest possible ObjectID.
+var maxOID = bson.RawValue{
+	Type:  bson.TypeObjectID,
+	Value: bytes.Repeat([]byte{0xff}, len(bson.NilObjectID)),
+}
 
 // processPartitionIDRangeTasks processes all of the given namespace’s
 // partitionIDRange tasks and returns them, sorted by lower bound.
@@ -41,24 +52,80 @@ func (suite *IntegrationTestSuite) processPartitionIDRangeTasks(
 
 // waitForPartitioningReads waits until partitioning queries, which may read
 // from secondaries, see all of the collection’s documents.
+//
+// Successive partitioning queries may read from different secondaries, so
+// this waits for every member that holds the collection. To do that, it
+// writes to another collection in the same database with a write concern
+// that requires every such member. Replication is in order, so once every
+// member has that write, every member also has the collection’s documents.
+//
+// NB: This assumes that the collection is unsharded.
 func (suite *IntegrationTestSuite) waitForPartitioningReads(
 	coll *mongo.Collection,
 	docsCount int,
 ) {
-	ctx := suite.T().Context()
-
-	suite.Require().Eventually(
-		func() bool {
-			count, err := partitions.ForPartitionAggregation(coll).CountDocuments(ctx, bson.D{})
-			suite.Require().NoError(err)
-
-			return count == int64(docsCount)
-		},
+	ctx, cancel := contextplus.WithTimeoutCause(
+		suite.T().Context(),
 		time.Minute,
-		10*time.Millisecond,
-		"partitioning reads should see all %d documents",
-		docsCount,
+		fmt.Errorf("await partition reads"),
 	)
+	defer cancel()
+
+	membersCount := suite.countMembersHoldingDatabase(coll.Database())
+
+	barrierColl := coll.Database().Collection(
+		"partitioningReadsBarrier",
+		options.Collection().SetWriteConcern(&writeconcern.WriteConcern{W: membersCount}),
+	)
+	_, err := barrierColl.InsertOne(ctx, bson.D{})
+	suite.Require().NoError(err, "all %d members should replicate the write", membersCount)
+
+	count, err := partitions.ForPartitionAggregation(coll).CountDocuments(ctx, bson.D{})
+	suite.Require().NoError(err)
+	suite.Require().EqualValues(docsCount, count, "partitioning reads should see all documents")
+}
+
+// countMembersHoldingDatabase returns the number of data-bearing members in
+// the replica set that holds the given database’s unsharded collections. In
+// a sharded cluster, that’s the database’s primary shard.
+func (suite *IntegrationTestSuite) countMembersHoldingDatabase(db *mongo.Database) int {
+	ctx := suite.T().Context()
+	client := db.Client()
+
+	hello, err := util.GetHelloRaw(ctx, client, option.None[*readpref.ReadPref]())
+	suite.Require().NoError(err)
+
+	if hello.Lookup("msg").IsZero() {
+		var resp struct {
+			Hosts, Passives []string
+		}
+		suite.Require().NoError(bson.Unmarshal(hello, &resp))
+
+		// A standalone has no hosts.
+		return max(1, len(resp.Hosts)+len(resp.Passives))
+	}
+
+	configDB := client.Database("config")
+
+	var dbDoc struct{ Primary string }
+	suite.Require().NoError(
+		configDB.Collection("databases").
+			FindOne(ctx, bson.D{{"_id", db.Name()}}).
+			Decode(&dbDoc),
+	)
+
+	var shardDoc struct{ Host string }
+	suite.Require().NoError(
+		configDB.Collection("shards").
+			FindOne(ctx, bson.D{{"_id", dbDoc.Primary}}).
+			Decode(&shardDoc),
+	)
+
+	// The host string is “setName/host1,host2,…”.
+	_, hosts, found := strings.Cut(shardDoc.Host, "/")
+	suite.Require().True(found, "shard host string (%#q) should name a replica set", shardDoc.Host)
+
+	return len(strings.Split(hosts, ","))
 }
 
 func (suite *IntegrationTestSuite) findPartitionIDRangeTasks(
@@ -158,18 +225,43 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_MixedIDTypes() {
 		},
 	}
 
-	// Partitioning twice ensures that retrying a collection task doesn’t
-	// duplicate its range tasks.
-	for range 2 {
-		suite.Require().NoError(
-			verifier.partitionCollection(ctx, collTask, 0, collBytes, docsCount),
-		)
-	}
+	greatestOID := bsontools.ToRawValue(
+		lo.MaxBy(
+			lo.FilterMap(
+				docs,
+				func(doc any, _ int) (bson.ObjectID, bool) {
+					oid, ok := doc.(bson.D)[0].Value.(bson.ObjectID)
+					return oid, ok
+				},
+			),
+			func(a, b bson.ObjectID) bool { return bytes.Compare(a[:], b[:]) > 0 },
+		),
+	)
+
+	suite.Require().NoError(
+		verifier.partitionCollection(ctx, collTask, 0, collBytes, docsCount),
+	)
+
+	// Retrying the collection task shouldn’t duplicate its range tasks, even
+	// if the source’s greatest ObjectID changes in between.
+	newDoc := bson.D{{"_id", bson.NewObjectID()}, {"payload", "new"}}
+	_, err = coll.InsertOne(ctx, newDoc)
+	suite.Require().NoError(err)
+	docs = append(docs, newDoc)
+	suite.waitForPartitioningReads(coll, len(docs))
+
+	suite.Require().NoError(
+		verifier.partitionCollection(ctx, collTask, 0, collBytes, docsCount),
+	)
 
 	rangeTasks := suite.findPartitionIDRangeTasks(verifier, ns)
 	suite.Require().Len(rangeTasks, 3, "range tasks")
 
-	expectedRanges := idPartitionRanges
+	expectedRanges := [][2]bson.RawValue{
+		{minKey, minOID},
+		{minOID, greatestOID},
+		{greatestOID, maxKey},
+	}
 	for i, rangeTask := range rangeTasks {
 		suite.Assert().Equal(tasks.Added, rangeTask.Status)
 		suite.Assert().Equal(expectedRanges[i][0], rangeTask.QueryFilter.Partition.Key.Lower, "range %d lower", i)
@@ -224,6 +316,103 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_MixedIDTypes() {
 	suite.Assert().Len(foundIDs, len(docs), "partitions should cover all documents")
 }
 
+func (suite *IntegrationTestSuite) TestPartitionIDRange_NoObjectIDs() {
+	ctx := suite.T().Context()
+
+	verifier := suite.BuildVerifier()
+	if !verifier.srcHasSampleRate() {
+		suite.T().Skip("Need a source version with $sampleRate.")
+	}
+
+	verifier.SetPartitioningScheme(partitions.SchemeID)
+
+	dbName := suite.DBNameForTest()
+	collName := "coll"
+	ns := dbName + "." + collName
+	coll := suite.srcMongoClient.Database(dbName).Collection(collName)
+
+	// These _id types sort before and after the ObjectID range.
+	var docs []any
+	for i := range 300 {
+		payload := testutil.RandomString(100)
+
+		docs = append(
+			docs,
+			bson.D{{"_id", i}, {"payload", payload}},
+			bson.D{{"_id", bson.NewDateTimeFromTime(time.UnixMilli(int64(i)))}, {"payload", payload}},
+		)
+	}
+
+	_, err := coll.InsertMany(ctx, docs)
+	suite.Require().NoError(err)
+	suite.waitForPartitioningReads(coll, len(docs))
+
+	verifier.partitionSizeInBytes = 10_000
+
+	collBytes, docsCount, err := partitions.GetSizeAndDocumentCount(
+		ctx,
+		logger.NewDebugLogger(),
+		coll,
+	)
+	suite.Require().NoError(err)
+
+	collTask := &tasks.Task{
+		PrimaryKey: bson.NewObjectID(),
+		Type:       tasks.VerifyCollection,
+		QueryFilter: tasks.QueryFilter{
+			Namespace: ns,
+		},
+	}
+
+	suite.Require().NoError(
+		verifier.partitionCollection(ctx, collTask, 0, collBytes, docsCount),
+	)
+
+	// Retrying the collection task should reuse the existing range, even if
+	// the source has an ObjectID by then.
+	newDoc := bson.D{{"_id", bson.NewObjectID()}, {"payload", "new"}}
+	_, err = coll.InsertOne(ctx, newDoc)
+	suite.Require().NoError(err)
+	docs = append(docs, newDoc)
+	suite.waitForPartitioningReads(coll, len(docs))
+
+	suite.Require().NoError(
+		verifier.partitionCollection(ctx, collTask, 0, collBytes, docsCount),
+	)
+
+	rangeTasks := suite.processPartitionIDRangeTasks(verifier, ns)
+
+	// With no ObjectIDs, a single range spans all _ids.
+	suite.Assert().Equal(
+		mslices.Of(mslices.Of(minKey, maxKey)),
+		lo.Map(
+			rangeTasks,
+			func(t tasks.Task, _ int) []bson.RawValue {
+				return mslices.Of(t.QueryFilter.Partition.Key.Lower, t.QueryFilter.Partition.Upper)
+			},
+		),
+		"range tasks’ bounds",
+	)
+
+	var allChildren []tasks.Task
+
+	for _, rangeTask := range rangeTasks {
+		children := suite.findChildPartitionTasks(verifier, rangeTask.PrimaryKey)
+		suite.assertContiguousPartitions(rangeTask, children)
+
+		allChildren = append(allChildren, children...)
+	}
+
+	foundIDs := map[string]struct{}{}
+	for _, child := range allChildren {
+		for _, id := range suite.findIDsInPartition(verifier, child.QueryFilter.Partition) {
+			foundIDs[string(id.Type)+string(id.Value)] = struct{}{}
+		}
+	}
+
+	suite.Assert().Len(foundIDs, len(docs), "partitions should cover all documents")
+}
+
 func (suite *IntegrationTestSuite) TestPartitionIDRange_Resume() {
 	ctx := suite.T().Context()
 
@@ -255,29 +444,24 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_Resume() {
 
 	verifier.partitionSizeInBytes = 10_000
 
-	objIDRange := idPartitionRanges[1]
+	objIDRange := [2]bson.RawValue{minOID, maxOID}
 	resumeFrom := bsontools.ToRawValue(ids[len(ids)/2])
 
-	suite.Require().NoError(
-		verifier.ensurePartitionIDRangeTask(
-			ctx,
-			&partitions.Partition{
-				Key: partitions.PartitionKey{Lower: objIDRange[0]},
-				Ns: &partitions.Namespace{
-					DB:   dbName,
-					Coll: collName,
-				},
-				Upper: objIDRange[1],
+	rangeTask, err := verifier.ensurePartitionIDRangeTask(
+		ctx,
+		&partitions.Partition{
+			Key: partitions.PartitionKey{Lower: objIDRange[0]},
+			Ns: &partitions.Namespace{
+				DB:   dbName,
+				Coll: collName,
 			},
-			nil,
-			ns,
-			bson.NewObjectID(),
-		),
+			Upper: objIDRange[1],
+		},
+		nil,
+		ns,
+		bson.NewObjectID(),
 	)
-
-	rangeTasks := suite.findPartitionIDRangeTasks(verifier, ns)
-	suite.Require().Len(rangeTasks, 1)
-	rangeTask := rangeTasks[0]
+	suite.Require().NoError(err)
 
 	// Simulate a prior, interrupted attempt that created one partition.
 	_, err = verifier.insertPartitionVerificationTask(
@@ -296,7 +480,7 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_Resume() {
 	)
 	suite.Require().NoError(err)
 
-	rangeTasks = suite.processPartitionIDRangeTasks(verifier, ns)
+	rangeTasks := suite.processPartitionIDRangeTasks(verifier, ns)
 	suite.Require().Len(rangeTasks, 1)
 	suite.Assert().Equal(tasks.Completed, rangeTasks[0].Status)
 
@@ -347,20 +531,25 @@ func (suite *IntegrationTestSuite) TestPartitionIDRange_Reset() {
 		collTask.Status = lo.Ternary(fullNs == "foo.bar", tasks.Processing, tasks.Completed)
 		suite.Require().NoError(verifier.UpdateVerificationTask(ctx, collTask))
 
-		for _, idRange := range idPartitionRanges {
-			suite.Require().NoError(
-				verifier.ensurePartitionIDRangeTask(
-					ctx,
-					&partitions.Partition{
-						Key:   partitions.PartitionKey{Lower: idRange[0]},
-						Ns:    &partitions.Namespace{DB: ns[0], Coll: ns[1]},
-						Upper: idRange[1],
-					},
-					nil,
-					fullNs,
-					collTask.PrimaryKey,
-				),
+		idRanges := mslices.Of(
+			[2]bson.RawValue{minKey, minOID},
+			[2]bson.RawValue{minOID, maxOID},
+			[2]bson.RawValue{maxOID, maxKey},
+		)
+
+		for _, idRange := range idRanges {
+			_, err := verifier.ensurePartitionIDRangeTask(
+				ctx,
+				&partitions.Partition{
+					Key:   partitions.PartitionKey{Lower: idRange[0]},
+					Ns:    &partitions.Namespace{DB: ns[0], Coll: ns[1]},
+					Upper: idRange[1],
+				},
+				nil,
+				fullNs,
+				collTask.PrimaryKey,
 			)
+			suite.Require().NoError(err)
 		}
 
 		rangeTasks := suite.findPartitionIDRangeTasks(verifier, fullNs)

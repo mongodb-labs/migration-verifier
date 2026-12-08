@@ -45,6 +45,11 @@ func (suite *IntegrationTestSuite) TestCappedCollection_Partitioning() {
 		suite.Require().NoError(err)
 	}
 
+	suite.waitForPartitioningReads(
+		suite.srcMongoClient.Database(dbName).Collection(collName),
+		len(docs),
+	)
+
 	verifier := suite.BuildVerifier()
 	verifier.SetPartitioningScheme("_id")
 	verifier.SetSrcNamespaces(mslices.Of(ns))

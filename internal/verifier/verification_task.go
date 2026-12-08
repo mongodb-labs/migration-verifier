@@ -218,13 +218,16 @@ func (verifier *Verifier) insertPartitionVerificationTask(
 // If a task with the same parent & lower bound already exists, this does
 // nothing. That makes it safe to call this more than once for the same range
 // (e.g., if a collection task is retried).
+//
+// This returns the persisted task. The task may already exist, in which the
+// returned task’s upper bound may differ from idRange’s.
 func (verifier *Verifier) ensurePartitionIDRangeTask(
 	ctx context.Context,
 	idRange *partitions.Partition,
 	shardKeys []string,
 	dstNamespace string,
 	parentTaskID bson.ObjectID,
-) error {
+) (tasks.Task, error) {
 	lo.Assertf(
 		verifier.generation == 0,
 		"%#q tasks are only for generation 0, not %d",
@@ -248,9 +251,11 @@ func (verifier *Verifier) ensurePartitionIDRangeTask(
 		ParentTaskID: option.Some(parentTaskID),
 	}
 
-	return retry.New().WithCallback(
+	var persisted tasks.Task
+
+	err := retry.New().WithCallback(
 		func(ctx context.Context, _ *retry.FuncInfo) error {
-			_, err := verifier.verificationTaskCollection().UpdateOne(
+			return verifier.verificationTaskCollection().FindOneAndUpdate(
 				ctx,
 				// NB: The parent_task_id index serves this query.
 				bson.D{
@@ -261,10 +266,10 @@ func (verifier *Verifier) ensurePartitionIDRangeTask(
 				bson.D{
 					{"$setOnInsert", task},
 				},
-				options.UpdateOne().SetUpsert(true),
-			)
-
-			return err
+				options.FindOneAndUpdate().
+					SetUpsert(true).
+					SetReturnDocument(options.After),
+			).Decode(&persisted)
 		},
 		"persisting %#q task for %#q (%v to %v)",
 		task.Type,
@@ -272,6 +277,8 @@ func (verifier *Verifier) ensurePartitionIDRangeTask(
 		idRange.Key.Lower,
 		idRange.Upper,
 	).Run(ctx, verifier.logger)
+
+	return persisted, err
 }
 
 func (verifier *Verifier) createDocumentRecheckTask(

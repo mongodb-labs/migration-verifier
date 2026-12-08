@@ -1346,21 +1346,20 @@ func (suite *IntegrationTestSuite) TestGetNamespaceStatistics_Gen0() {
 	// its namespace isn’t complete even if all of its existing partitions
 	// are done. The partitioning task shouldn’t affect partition, document,
 	// or byte counts.
-	suite.Require().NoError(
-		verifier.ensurePartitionIDRangeTask(
-			ctx,
-			&partitions.Partition{
-				Ns: &partitions.Namespace{DB: "mydb", Coll: "coll2"},
-				Key: partitions.PartitionKey{
-					Lower: bsontools.ToRawValue(bson.MinKey{}),
-				},
-				Upper: bsontools.ToRawValue(bson.MaxKey{}),
+	_, err = verifier.ensurePartitionIDRangeTask(
+		ctx,
+		&partitions.Partition{
+			Ns: &partitions.Namespace{DB: "mydb", Coll: "coll2"},
+			Key: partitions.PartitionKey{
+				Lower: bsontools.ToRawValue(bson.MinKey{}),
 			},
-			nil,
-			"faux.dstnamespace",
-			bson.NewObjectID(),
-		),
+			Upper: bsontools.ToRawValue(bson.MaxKey{}),
+		},
+		nil,
+		"faux.dstnamespace",
+		bson.NewObjectID(),
 	)
+	suite.Require().NoError(err)
 
 	stats, err = verifier.GetPersistedNamespaceStatistics(ctx, verifier.generation)
 	suite.Require().NoError(err)
