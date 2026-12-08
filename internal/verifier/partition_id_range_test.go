@@ -2,11 +2,11 @@ package verifier
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/10gen/migration-verifier/contextplus"
 	"github.com/10gen/migration-verifier/internal/logger"
 	"github.com/10gen/migration-verifier/internal/partitions"
 	"github.com/10gen/migration-verifier/internal/testutil"
@@ -64,7 +64,11 @@ func (suite *IntegrationTestSuite) waitForPartitioningReads(
 	coll *mongo.Collection,
 	docsCount int,
 ) {
-	ctx, cancel := context.WithTimeout(suite.T().Context(), time.Minute)
+	ctx, cancel := contextplus.WithTimeoutCause(
+		suite.T().Context(),
+		time.Minute,
+		fmt.Errorf("await partition reads"),
+	)
 	defer cancel()
 
 	membersCount := suite.countMembersHoldingDatabase(coll.Database())
