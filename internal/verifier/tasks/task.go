@@ -85,9 +85,9 @@ var AllTypes = mapset.NewSet(
 	Primary,
 )
 
-// WorkerTypes returns the task types that workers process, which is every
+// WorkerTaskTypes returns the task types that workers process, which is every
 // type but Primary.
-func WorkerTypes() mapset.Set[Type] {
+func WorkerTaskTypes() mapset.Set[Type] {
 	types := AllTypes.Clone()
 	types.Remove(Primary)
 

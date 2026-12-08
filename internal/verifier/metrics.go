@@ -50,7 +50,7 @@ var metricPhases = []string{Check, Recheck, Idle}
 // metricWorkerTaskTypes are the task types that workers process. The
 // active-workers gauge reports each of these, even when no worker is
 // processing one, so that every type’s series always exists.
-var metricWorkerTaskTypes = tasks.WorkerTypes()
+var metricWorkerTaskTypes = tasks.WorkerTaskTypes()
 
 // Bucket boundaries. Durations are in seconds.
 var (

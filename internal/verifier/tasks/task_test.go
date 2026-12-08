@@ -33,12 +33,12 @@ func TestAllTypes_Complete(t *testing.T) {
 	assert.ElementsMatch(t, findTypeConstants(t), AllTypes)
 }
 
-func TestWorkerTypes(t *testing.T) {
-	workerTypes := WorkerTypes()
+func TestWorkerTaskTypes(t *testing.T) {
+	types := WorkerTaskTypes()
 
-	assert.NotContains(t, workerTypes, Primary, "workers never claim the primary task")
-	assert.ElementsMatch(t, AllTypes.ToSlice(), append(slices.Clone(workerTypes.ToSlice()), Primary))
-	assert.Subset(t, workerTypes, PriorityTypes)
+	assert.NotContains(t, types.ToSlice(), Primary, "workers never claim the primary task")
+	assert.ElementsMatch(t, AllTypes.ToSlice(), append(slices.Clone(types.ToSlice()), Primary))
+	assert.Subset(t, types, PriorityTypes)
 }
 
 // findTypeConstants returns the values of all constants that this package’s
